@@ -26,6 +26,10 @@ import { estimateTokens } from '../lib/tokens.mjs';
 import { isTooLong } from '../lib/upstream-errors.mjs';
 import { anthropicToAcpPrompt, anthropicToDoubaoPrompt, doubaoTextToAnthropicBlocks, buildAcpPrompt, DOUBAO_INPUT_CHAR_LIMIT, DOUBAO_CLI_OVERHEAD_RESERVE } from './messages-format.mjs';
 import { cliLoginPage } from './cli-login-page.mjs';
+import { validateAnthropicMessages, RequestValidationError } from './validate.mjs';
+import { createUsageLog } from './usage.mjs';
+import { createSlotLimiter } from './limits.mjs';
+import { mergeCatalog, modelListPayload } from './catalog.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = process.env.DOUBAO_PROXY_CONFIG || path.join(__dirname, 'doubao-config.json');
@@ -36,6 +40,8 @@ function loadCfg() {
   try { return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch { return { listen: '127.0.0.1:8791', apiKey: 'doubao-local-key', slots: 2 }; }
 }
 const cfg = loadCfg();
+const usageLog = createUsageLog({ dataDir: DATA_DIR });
+const limiter = createSlotLimiter({ config: cfg.limits });
 const SLOT_COUNT = Math.max(1, Number(cfg.slots) || 2);
 initProfiles(SLOT_COUNT); // 建 cli-profiles/slot-*/ 目录（ACP 多账号用）
 const slots = []; // index 1..SLOT_COUNT
@@ -164,6 +170,8 @@ async function acpAccountCandidates(preferredKey = '') {
 
 /** 带 tools 的请求走 ACP Task 通道（豆包 CLI，扣积分，MCP 工具注入） */
 async function handleAcpMessages(req, res, payload) {
+  const metrics = payload.__metrics || null;
+  const large = limiter.isLarge(Buffer.byteLength(JSON.stringify(payload || {})));
   let clientGone = false;
   let stopHeartbeat = () => {};
   // 注意：不能用 req.on('close') 判断客户端断开——请求体读完（readBody 之后）它就会触发，
@@ -229,14 +237,16 @@ async function handleAcpMessages(req, res, payload) {
     onThought: (d) => {
       if (!d) return;
       streamedReal = true;
+      if (metrics && metrics.ttftMs === null) metrics.ttftMs = Date.now() - metrics.startedAt;
       pushThought(d);
     },
     onText: (d) => {
       if (!payload.stream || clientGone || !d) return;
       streamedReal = true;
+      if (metrics && metrics.ttftMs === null) metrics.ttftMs = Date.now() - metrics.startedAt;
       startSse();
       ensureBlock('text');
-      sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: openIndex, delta: { type: 'text_delta', text: d } });
+      sendSse(res, 'content_block_delta', { index: openIndex, delta: { type: 'text_delta', text: d } });
       streamedText += d;
     },
   };
@@ -271,12 +281,29 @@ async function handleAcpMessages(req, res, payload) {
   let usedKey = '';
   for (const acct of candidates) {
     if (clientGone) return;
+    const acctName = acct.key || 'default';
+    const lease = await limiter.acquire(acctName, { large });
+    if (!lease.ok) {
+      tried.push(`${acctName}: ${lease.reason === 'large_budget' ? '大请求配额已满' : '并发排队超时'}`);
+      console.error(`[acp] 账号 ${acctName} 跳过：${lease.reason}`);
+      continue;
+    }
+    if (metrics) metrics.account = acctName;
+    try {
     // 流式响应在 runTask 里就可能开始写（onText→startSse），所以账号头要在尝试前就设好
     try { if (!res.headersSent) res.setHeader('x-doubao-account', acct.key || 'default'); } catch {}
     let out;
     try { out = await acpRunner.runTask({ ...baseTask, env: acct.env, accountKey: acct.key }); }
     catch (e) { out = { type: 'error', message: String(e?.message || e) }; }
-    if (out && out.type !== 'error') { usedKey = out.accountKey || acct.key || 'default'; console.error('[acp] 200 <- 账号 ' + usedKey); }
+    if (out && out.type !== 'error') {
+      usedKey = out.accountKey || acct.key || 'default';
+      console.error('[acp] 200 <- 账号 ' + usedKey);
+      if (metrics) {
+        metrics.ok = true;
+        metrics.inputEstimate = inputEstimate;
+        metrics.outputTokens = estimateTokens((out.text || streamedText || '') + (out.thought || streamedThought || '') + JSON.stringify(out.calls || []));
+      }
+    }
     outcome = out;
     if (out?.type !== 'error') break;
     const failKey = out?.accountKey || acct.key || '';
@@ -287,6 +314,9 @@ async function handleAcpMessages(req, res, payload) {
     clearAccountBalanceCache(failKey);
     tried.push(`${failKey || 'default'}: ${msg.slice(0, 160)}`);
     console.error(`[acp] 账号 ${failKey || 'default'} 失败，尝试下一个：${msg.slice(0, 160)}`);
+    } finally {
+      lease.release();
+    }
   }
   if (clientGone) { stopHeartbeat(); return; }
   stopHeartbeat();
@@ -294,6 +324,7 @@ async function handleAcpMessages(req, res, payload) {
   try { if (!res.headersSent) res.setHeader('x-doubao-account', acctLabel); } catch {}
 
   if (outcome.type === 'error') {
+    if (metrics) metrics.ok = false;
     const msg = String(outcome.message || '');
     // 上下文超长：返回 Anthropic 400 invalid_request_error，Claude Code 收到 "prompt is too long" 会自动压缩再重试
     if (isTooLong(msg)) {
@@ -366,7 +397,35 @@ async function handleMessages(req, res) {
   if (!authOk(req)) return json(res, 401, { type: 'error', error: { type: 'authentication_error', message: 'invalid doubao api key' } });
   let payload;
   try { payload = JSON.parse((await readBody(req)).toString('utf8')); } catch { return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: 'invalid json' } }); }
+  try { validateAnthropicMessages(payload); }
+  catch (e) {
+    if (e instanceof RequestValidationError) {
+      return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: e.message, param: e.param || undefined, code: e.code } });
+    }
+    throw e;
+  }
+  const metrics = { startedAt: Date.now(), ttftMs: null, reuse: false, account: '', channel: 'chat', inputEstimate: null, outputTokens: null, ok: undefined };
+  try {
+    await dispatchMessages(req, res, payload, metrics);
+  } finally {
+    usageLog.record({
+      channel: metrics.channel,
+      ok: metrics.ok !== false && res.statusCode >= 200 && res.statusCode < 400,
+      status: res.statusCode,
+      model: String(payload.model || ''),
+      account: metrics.account || String(res.getHeader?.('x-doubao-account') || ''),
+      durationMs: Date.now() - metrics.startedAt,
+      ttftMs: metrics.ttftMs,
+      inputTokens: metrics.inputEstimate,
+      outputTokens: metrics.outputTokens,
+      reuse: metrics.reuse === true,
+      stream: !!payload.stream,
+    });
+  }
+}
 
+/** 按 tools 与配置选择通道（原 handleMessages 的通道路由部分，逻辑不变）。 */
+async function dispatchMessages(req, res, payload, metrics) {
   const hasTools = Array.isArray(payload.tools) && payload.tools.length > 0;
   // 带 tools 时走哪条路：cfg.chatTools（或环境变量 DOUBAO_CHAT_TOOLS）= 'expert' | 'fast'
   // → 先走直连 Chat 的 Chat 模式模型（带 10040 真实思考块 + 服务端会话续轮），失败且 ACP 可用再回落 ACP；
@@ -375,19 +434,18 @@ async function handleMessages(req, res) {
   const useChatTools = chatToolsMode === 'expert' || chatToolsMode === 'fast';
   if (hasTools) {
     if (useChatTools) {
-      const done = await runChatChannel(req, res, payload, { fallback: acpEnabled, chatModelMode: chatToolsMode });
+      const done = await runChatChannel(req, res, payload, { fallback: acpEnabled, chatModelMode: chatToolsMode, metrics });
       if (done) return;
       // Chat 失败且尚未写响应（fallback: acpEnabled）：落到下面的 ACP 通道兜底
     }
     if (!acpEnabled) {
       // ACP 不可用且没走 Chat 工具通道：保持旧行为（Work 模型直连 Chat）
-      if (!useChatTools) await runChatChannel(req, res, payload);
+      if (!useChatTools) await runChatChannel(req, res, payload, { metrics });
       return;
     }
     // 带 tools 的请求走 ACP Task 通道（Task 模式工具调用可靠、上下文另有截断兜底）
     // 豆包上游按字符卡上限（≈262144）：超过时从最旧的消息开始丢弃历史，而不是回 400 逼 Claude Code 整段压缩。
     // 预算还要扣掉工具引导语、MCP 工具 schema，以及豆包 CLI 自身的 system prompt 等不可控开销。
-    const toolsJson = JSON.stringify(payload.tools || []);
     const guide = buildToolGuide(payload.tools || []);
     // 实际注入豆包的只有核心工具 schema（toBridgeTools 按 CORE_MCP_TOOLS 过滤），其余工具降级为
     // guide 里的文本清单——预算要按「真实注入量」算，否则会把 ~188k 的全量 tools 当开销，
@@ -400,11 +458,18 @@ async function handleMessages(req, res) {
       payload.__acpTruncated = { droppedChars: built.droppedChars, promptChars: built.prompt.length, budget: charBudget };
       try { fs.appendFileSync(path.join(__dirname, '..', 'logs', 'pool-errors.log'), new Date().toISOString() + ` [doubao] truncated droppedChars=${built.droppedChars} promptChars=${built.prompt.length} budget=${charBudget}\n`); } catch {}
     }
+    metrics.channel = 'acp';
+    metrics.account = '';
+    metrics.ttftMs = null;
+    metrics.inputEstimate = null;
+    metrics.outputTokens = null;
+    metrics.ok = undefined;
+    payload.__metrics = metrics;
     return await handleAcpMessages(req, res, payload);
   }
 
   // 无 tools：直连 Chat 通道
-  await runChatChannel(req, res, payload);
+  await runChatChannel(req, res, payload, { metrics });
 }
 
 // ---- 直连 Chat 会话复用状态：conversation_id 续轮（对标 ACP 的空闲会话） ----
@@ -487,7 +552,7 @@ function createToolTagFilter({ onText }) {
   };
 }
 
-async function runChatChannel(req, res, payload, { fallback = false, chatModelMode = '' } = {}) {
+async function runChatChannel(req, res, payload, { fallback = false, chatModelMode = '', metrics = null } = {}) {
   // 直连 Chat 通道（Cookie 直连 /chat/completion SSE，工具走 <dsh_tool_call> 文本标签协议）：
   //   - 同对话的后续轮次复用服务端会话：只发增量文本（conversation_id 续轮），不再每轮压平全量历史；
   //   - chatModelMode='expert'/'fast' 时选 Chat 模式模型（带 10040 真实思考块），否则沿用 Work 模型；
@@ -506,6 +571,8 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
   }
   const timeoutMs = Number(cfg.chatTimeoutMs) > 0 ? Number(cfg.chatTimeoutMs) : 300000;
   const chatTried = [];
+  const large = limiter.isLarge(Buffer.byteLength(JSON.stringify(payload || {})));
+  const markDelta = () => { if (metrics && metrics.ttftMs === null) metrics.ttftMs = Date.now() - metrics.startedAt; };
 
   // ---- Anthropic SSE 输出状态（payload.stream 才写） ----
   let clientGone = false;
@@ -553,6 +620,7 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
   /** 一次上游尝试：runTask + 流式回调（流式时返回的 filter 里攒着工具标签）。 */
   const attempt = async (slot, e, text, convOpts) => {
     inputEstimate = estimateTokens(text) || 1;
+    if (metrics) { metrics.inputEstimate = inputEstimate; metrics.account = `slot-${slot.index}`; }
     let filter = null;
     let thought = '';
     if (payload.stream) filter = createToolTagFilter({ onText: (t) => pushText(t) });
@@ -563,8 +631,8 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
         signal: abortCtl.signal,
         conversation: convOpts.conversation,
         localConversationId: convOpts.localConversationId,
-        onThought: (d) => { if (payload.stream) streamedReal = true; thought += d; pushThought(d); },
-        onText: (d) => { if (payload.stream) streamedReal = true; if (filter) filter.push(d); },
+        onThought: (d) => { if (payload.stream) streamedReal = true; if (d) markDelta(); thought += d; pushThought(d); },
+        onText: (d) => { if (d) markDelta(); if (payload.stream) streamedReal = true; if (filter) filter.push(d); },
       });
     } catch (err) {
       outcome = { ok: false, errors: [String(err?.message || err)], code: '' };
@@ -576,6 +644,7 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
   const finishOk = (r) => {
     const outcome = r.outcome;
     const text = String(outcome?.text ?? '');
+    if (metrics) { metrics.ok = true; metrics.outputTokens = estimateTokens(text + r.thought); }
     if (payload.stream) {
       // 必须在任何 content_block_* 之前开流（写 200 头 + message_start）：
       // 模型直接吐 <dsh_tool_call> 标签而没先流任何 thought/text 时 sseStarted 仍为 false，
@@ -620,6 +689,7 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
   /** 流式已开但上游后续失败：跟 ACP 一致，结束这次响应（无法再换号/回退 ACP）。 */
   const finishStreamError = (msg) => {
     console.error(`[doubao-proxy] chat 流式中途失败：${String(msg || '').slice(0, 200)}`);
+    if (metrics) metrics.ok = false;
     if (!sseStarted) return;
     try {
       closeOpenBlock();
@@ -640,53 +710,64 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
       : (models.find((m) => m.id === wantModel) || models.find((m) => m.isDefault) || models[0]);
     if (!e) { chatTried.push(`slot${slot.index}: ${chatModelMode ? `模型目录没有 Chat 模式 ${chatModelMode} 模型` : '模型目录为空'}`); continue; }
     const accountKey = `slot-${slot.index}`;
-    const effort = String(payload.metadata?.effort || (chatModelMode ? (e.defaultEffort || 'medium') : 'medium'));
-    const reqMeta = { accountKey, tools: payload.tools || [], system: payload.system, messages, modelId: String(e.id), effort };
-    try { if (!res.headersSent) res.setHeader('x-doubao-account', accountKey); } catch {}
+    const lease = await limiter.acquire(accountKey, { large });
+    if (!lease.ok) {
+      chatTried.push(`${accountKey}: ${lease.reason === 'large_budget' ? '大请求配额已满' : '并发排队超时'}`);
+      continue;
+    }
+    try {
+      const effort = String(payload.metadata?.effort || (chatModelMode ? (e.defaultEffort || 'medium') : 'medium'));
+      const reqMeta = { accountKey, tools: payload.tools || [], system: payload.system, messages, modelId: String(e.id), effort };
+      try { if (!res.headersSent) res.setHeader('x-doubao-account', accountKey); } catch {}
 
-    // 1) 续会话：同对话已有服务端会话 → 只发增量文本
-    const hit = findChatConversation(reqMeta);
-    if (hit) {
-      const r1 = await attempt(slot, e, hit.deltaText, {
-        effort,
-        conversation: { conversationId: hit.state.conversationId, sectionId: hit.state.sectionId, lastMessageIndex: hit.state.messageIndex },
-        localConversationId: hit.state.localConversationId,
-      });
-      if (r1.outcome.ok) {
-        chatConversations.set(hit.id, nextChatConversation(hit.state, { info: r1.outcome.conversation, messages, now: Date.now() }));
-        console.error(`[doubao-proxy] 200 chat(reuse ${hit.deltaText.length}字) <- slot${slot.index} (${e.id})`);
-        finishOk(r1);
+      // 1) 续会话：同对话已有服务端会话 → 只发增量文本
+      const hit = findChatConversation(reqMeta);
+      if (hit) {
+        const r1 = await attempt(slot, e, hit.deltaText, {
+          effort,
+          conversation: { conversationId: hit.state.conversationId, sectionId: hit.state.sectionId, lastMessageIndex: hit.state.messageIndex },
+          localConversationId: hit.state.localConversationId,
+        });
+        if (r1.outcome.ok) {
+          chatConversations.set(hit.id, nextChatConversation(hit.state, { info: r1.outcome.conversation, messages, now: Date.now() }));
+          if (metrics) metrics.reuse = true;
+          console.error(`[doubao-proxy] 200 chat(reuse ${hit.deltaText.length}字) <- slot${slot.index} (${e.id})`);
+          finishOk(r1);
+          return true;
+        }
+        chatConversations.delete(hit.id);
+        console.error(`[doubao-proxy] chat 续会话失败，改开新会话：${(r1.outcome.errors || []).join('; ').slice(0, 160)}`);
+        if (payload.stream && (streamedReal || sseStarted)) { finishStreamError((r1.outcome.errors || []).join('; ')); return true; }
+        // 没吐过内容：落到下面冷开新会话（同槽）
+      }
+
+      // 2) 冷开新会话：完整压平提示词（按预算裁剪旧历史）
+      const prompt = anthropicToDoubaoPrompt(payload, { maxChars: chatBudget });
+      const localConversationId = `cli-${crypto.randomBytes(8).toString('hex')}`;
+      const r2 = await attempt(slot, e, prompt, { effort, localConversationId });
+      if (r2.outcome.ok) {
+        const info = r2.outcome.conversation;
+        if (info && info.conversationId) {
+          const id = `conv_${crypto.randomBytes(6).toString('hex')}`;
+          const base = newChatConversation({ id, accountKey, tools: payload.tools || [], system: payload.system, modelId: String(e.id), effort, localConversationId, messages, now: Date.now() });
+          chatConversations.set(id, nextChatConversation(base, { info, messages, now: Date.now() }));
+          pruneChatConversations();
+        }
+        console.error(`[doubao-proxy] 200 chat <- slot${slot.index} (${e.id}) at ${Date.now()}`);
+        finishOk(r2);
         return true;
       }
-      chatConversations.delete(hit.id);
-      console.error(`[doubao-proxy] chat 续会话失败，改开新会话：${(r1.outcome.errors || []).join('; ').slice(0, 160)}`);
-      if (payload.stream && (streamedReal || sseStarted)) { finishStreamError((r1.outcome.errors || []).join('; ')); return true; }
-      // 没吐过内容：落到下面冷开新会话（同槽）
+      chatTried.push(`slot${slot.index}: ${(r2.outcome.errors || []).join('; ').slice(0, 120)}`);
+      if (payload.stream && (streamedReal || sseStarted)) { finishStreamError((r2.outcome.errors || []).join('; ')); return true; }
+    } finally {
+      lease.release();
     }
-
-    // 2) 冷开新会话：完整压平提示词（按预算裁剪旧历史）
-    const prompt = anthropicToDoubaoPrompt(payload, { maxChars: chatBudget });
-    const localConversationId = `cli-${crypto.randomBytes(8).toString('hex')}`;
-    const r2 = await attempt(slot, e, prompt, { effort, localConversationId });
-    if (r2.outcome.ok) {
-      const info = r2.outcome.conversation;
-      if (info && info.conversationId) {
-        const id = `conv_${crypto.randomBytes(6).toString('hex')}`;
-        const base = newChatConversation({ id, accountKey, tools: payload.tools || [], system: payload.system, modelId: String(e.id), effort, localConversationId, messages, now: Date.now() });
-        chatConversations.set(id, nextChatConversation(base, { info, messages, now: Date.now() }));
-        pruneChatConversations();
-      }
-      console.error(`[doubao-proxy] 200 chat <- slot${slot.index} (${e.id}) at ${Date.now()}`);
-      finishOk(r2);
-      return true;
-    }
-    chatTried.push(`slot${slot.index}: ${(r2.outcome.errors || []).join('; ').slice(0, 120)}`);
-    if (payload.stream && (streamedReal || sseStarted)) { finishStreamError((r2.outcome.errors || []).join('; ')); return true; }
   }
 
   if (clientGone) return true;
   if (fallback) return false; // 直连失败不写响应，交给 ACP 兜底
   if (preferred) { try { if (!res.headersSent) res.setHeader('x-doubao-account', preferred); } catch {} }
+  if (metrics) metrics.ok = false;
   json(res, 502, { type: 'error', error: { type: 'upstream_error', message: chatTried.length ? `所有豆包账号都失败: ${chatTried.join(' | ')}` : 'doubao error' } });
   return true;
 }
@@ -740,13 +821,29 @@ async function handleAdminStatus(req, res) {
   json(res, 200, { listen: cfg.listen, slots: out });
 }
 
-/** 模型列表：按当前选中的直连账号槽查豆包模型目录 */
+/** 模型列表：聚合所有已缓存槽目录（不强制打上游）；全空时才回源一次。 */
 async function handleModels(req, res) {
-  const slot = await pickSlot();
-  const models = await ensureModels(slot, true);
-  const data = models.map((m) => ({ id: m.id, object: 'model', display_name: m.name, created: 0, owned_by: 'doubao' }));
-  if (data.length === 0) data.push({ id: 'auto', object: 'model', display_name: 'Auto', created: 0, owned_by: 'doubao' });
-  json(res, 200, { object: 'list', data, has_more: false });
+  let entries = slots.map((slot) => ({ slot: slot.index, models: slot.models || [] }));
+  if (!entries.some((e) => e.models.length > 0)) {
+    const slot = await pickSlot();
+    const models = await ensureModels(slot);
+    entries = [{ slot: slot.index, models }];
+  }
+  json(res, 200, modelListPayload(mergeCatalog(entries)));
+}
+
+/** 多账号模型目录合并视图；?refresh=1 强制刷新已登录槽的目录缓存。 */
+async function handleAdminModels(req, res, url) {
+  const force = url.searchParams.get('refresh') === '1';
+  const entries = [];
+  for (const slot of slots) {
+    let models = slot.models || [];
+    try {
+      if (force && await slot.auth.resolveCookie()) models = await ensureModels(slot, true);
+    } catch { /* 单槽刷新失败不影响其它槽 */ }
+    entries.push({ slot: slot.index, models });
+  }
+  json(res, 200, { ...mergeCatalog(entries), generatedAt: new Date().toISOString() });
 }
 
 async function handleBalances(req, res) {
@@ -825,6 +922,8 @@ const server = http.createServer(async (req, res) => {
       if (!authOk(req)) return json(res, 401, { error: 'invalid doubao api key' });
       if (url.pathname === '/admin/status') return await handleAdminStatus(req, res);
       if (url.pathname === '/admin/balances') return await handleBalances(req, res);
+      if (url.pathname === '/admin/usage' && req.method === 'GET') return json(res, 200, usageLog.summary({ days: Number(url.searchParams.get('days') || 7) }));
+      if (url.pathname === '/admin/models' && req.method === 'GET') return await handleAdminModels(req, res, url);
       if (url.pathname === '/admin/accounts') return await handleAdminAccounts(req, res);
       if (url.pathname === '/admin/logout' && req.method === 'POST') {
         const slotIdx = Number(url.searchParams.get('slot') || '1');

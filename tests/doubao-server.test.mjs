@@ -91,3 +91,50 @@ test('GET /login/cli/status?slot=2', async () => {
   assert.equal(j.ok, true);
   assert.equal(j.slot, 2);
 });
+
+test('POST /v1/messages 参数校验：messages 为空 → 400 且 param=messages', async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/messages`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'x', messages: [] }),
+  });
+  assert.equal(r.status, 400);
+  const j = await r.json();
+  assert.equal(j.type, 'error');
+  assert.equal(j.error.type, 'invalid_request_error');
+  assert.equal(j.error.param, 'messages');
+});
+
+test('POST /v1/messages 参数校验：image block 明确 400（尚未支持）', async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/messages`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'x', messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'url', url: 'https://example.com/a.png' } }] }] }),
+  });
+  assert.equal(r.status, 400);
+  const j = await r.json();
+  assert.equal(j.error.type, 'invalid_request_error');
+  assert.match(j.error.message, /图片输入尚未支持/);
+});
+
+test('GET /admin/usage 需鉴权并返回汇总结构', async () => {
+  const r401 = await fetch(`http://127.0.0.1:${PORT}/admin/usage`);
+  assert.equal(r401.status, 401);
+  const r = await fetch(`http://127.0.0.1:${PORT}/admin/usage?days=7`, { headers: { 'x-api-key': 'doubao-local-key' } });
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.equal(j.days, 7);
+  assert.equal(typeof j.total, 'number');
+  assert.equal(typeof j.byModel, 'object');
+  assert.equal(typeof j.byChannel, 'object');
+  assert.equal(typeof j.byAccount, 'object');
+});
+
+test('GET /admin/models 需鉴权并返回目录快照', async () => {
+  const r401 = await fetch(`http://127.0.0.1:${PORT}/admin/models`);
+  assert.equal(r401.status, 401);
+  const r = await fetch(`http://127.0.0.1:${PORT}/admin/models`, { headers: { 'x-api-key': 'doubao-local-key' } });
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.equal(typeof j.count, 'number');
+  assert.ok(Array.isArray(j.models));
+  assert.equal(typeof j.generatedAt, 'string');
+});
