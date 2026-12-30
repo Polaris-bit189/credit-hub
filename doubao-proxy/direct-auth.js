@@ -22,6 +22,7 @@ import { dirname, join } from 'node:path'
 import { cookieHasSessionId, discoverLocalCookie, normalizeCookie } from './checkin.js'
 import { clearCliSessionCache, loadCliSession as loadDefaultCliSession, queryCliDeviceInfo as defaultQueryCliDevice } from './cli-session.js'
 import { resolveDshHome } from './dsh-home.js'
+import { encryptDocument, readJsonMaybeEncryptedSync, vaultKeyPathFor, writeJsonAtomicSync } from './vault.mjs'
 
 /** 豆包网页主站。 */
 export const DIRECT_BASE_URL = 'https://www.doubao.com'
@@ -299,7 +300,7 @@ function parseJsonSafe(text) {
 
 function readAuthState(statePath) {
   try {
-    const state = JSON.parse(readFileSync(statePath, 'utf8'))
+    const state = readJsonMaybeEncryptedSync(statePath, { keyPath: vaultKeyPathFor(statePath) })
     if (state === null || typeof state !== 'object') return undefined
     const device = state.device !== null && typeof state.device === 'object'
       ? {
@@ -329,9 +330,7 @@ function readAuthState(statePath) {
 /** 同步落盘设备指纹（deviceParams 是同步 API，只在首次生成兜底设备时调用一次）。 */
 function persistDeviceStateSync(statePath, state) {
   try {
-    const tmp = `${statePath}.${process.pid}.${Date.now()}.tmp`
-    writeFileSync(tmp, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 })
-    renameSync(tmp, statePath)
+    writeJsonAtomicSync(statePath, encryptDocument(state, vaultKeyPathFor(statePath)))
   } catch {
     // 持久化失败不影响本次请求；内存里仍复用同一稳定设备
   }
@@ -339,8 +338,9 @@ function persistDeviceStateSync(statePath, state) {
 
 async function persistAuthState(statePath, state) {
   await mkdir(dirname(statePath), { recursive: true })
+  const encrypted = encryptDocument(state, vaultKeyPathFor(statePath))
   const tmp = `${statePath}.${process.pid}.${Date.now()}.tmp`
-  await writeFile(tmp, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 })
+  await writeFile(tmp, JSON.stringify(encrypted, null, 2), { encoding: 'utf8', mode: 0o600 })
   await rename(tmp, statePath)
   try {
     await chmod(statePath, 0o600)
