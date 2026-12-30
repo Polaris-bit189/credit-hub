@@ -319,3 +319,29 @@ test('GET /v1/models/{id} 需鉴权；auto 可查；未知 404 model_not_found',
   assert.equal(j404.error.code, 'model_not_found');
   assert.equal(j404.error.type, 'invalid_request_error');
 });
+
+test('畸形 % 编码的 responses id → 400 OpenAI 错误形状（非 500）；无 key 仍 401', async () => {
+  const r401 = await fetch(`http://127.0.0.1:${PORT}/v1/responses/%E0%A4%A`);
+  assert.equal(r401.status, 401);
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/responses/%E0%A4%A`, { headers: { 'x-api-key': 'doubao-local-key' } });
+  assert.equal(r.status, 400);
+  const j = await r.json();
+  assert.equal(j.type, undefined);
+  assert.equal(j.error.type, 'invalid_request_error');
+  assert.equal(j.error.param, 'id');
+  assert.equal(j.error.code, 'invalid_request');
+  assert.equal(typeof j.error.message, 'string');
+});
+
+test('畸形 % 编码的 model id → 400 OpenAI 错误形状（非 500）；无 key 仍 401', async () => {
+  const r401 = await fetch(`http://127.0.0.1:${PORT}/v1/models/%E0%A4%A`);
+  assert.equal(r401.status, 401);
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/models/%E0%A4%A`, { headers: { 'x-api-key': 'doubao-local-key' } });
+  assert.equal(r.status, 400);
+  const j = await r.json();
+  assert.equal(j.type, undefined);
+  assert.equal(j.error.type, 'invalid_request_error');
+  assert.equal(j.error.param, 'model');
+  assert.equal(j.error.code, 'invalid_request');
+  assert.equal(typeof j.error.message, 'string');
+});

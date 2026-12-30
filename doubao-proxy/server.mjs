@@ -31,6 +31,7 @@ import { createUsageLog } from './usage.mjs';
 import { createSlotLimiter } from './limits.mjs';
 import { mergeCatalog, modelListPayload } from './catalog.mjs';
 import { decodeAnthropicRequest, createAnthropicSink } from './core/request.mjs';
+import { finishAcpStreamError, finishChatStreamError } from './core/stream-errors.mjs';
 import { decodeOpenAIChatRequest, createOpenAIChatSink, openaiErrorBody } from './core/openai-chat.mjs';
 import { createResponseStore, responseOwner, ResponseStoreError } from './responses-store.mjs';
 import { decodeResponsesRequest, validateResponsesRequest, createResponsesSink, canonicalAssistantFromOutput, responsesUsage } from './core/responses.mjs';
@@ -340,7 +341,12 @@ async function handleAcpMessages(req, res, payload, sink) {
     }
     const errMsg = tried.length > 0 ? `所有豆包账号都失败: ${tried.join(' | ')}` : (msg || 'doubao ACP error');
     if (payload.stream) {
-      sink.finish({ blocks: [], stopReason: 'end_turn', usage: { inputTokens: inputEstimate, outputTokens: estimateTokens(streamedText + streamedThought) } });
+      // Anthropic 保持 M1 空 finish；OpenAI 两协议走 streamError（失败帧，且不触发 onFinish 写缓存）
+      finishAcpStreamError(sink, {
+        message: errMsg,
+        usage: { inputTokens: inputEstimate, outputTokens: estimateTokens(streamedText + streamedThought) },
+        res,
+      });
     } else {
       sink.error(502, { type: 'upstream_error', message: errMsg });
     }
@@ -494,7 +500,9 @@ async function handleResponsesResource(req, res, url) {
   if (!requireOpenAIAuth(req, res)) return;
   const parts = url.pathname.split('/').filter(Boolean); // ['v1','responses',id] 或 [...,'input_items']
   if (parts.length < 3) return json(res, 404, openaiErrorBody({ message: 'not found', type: 'invalid_request_error', code: 'not_found' }));
-  const id = decodeURIComponent(parts[2]);
+  let id;
+  try { id = decodeURIComponent(parts[2]); }
+  catch { return json(res, 400, openaiErrorBody({ message: 'invalid response id', type: 'invalid_request_error', param: 'id', code: 'invalid_request' })); }
   if (parts.length === 4 && parts[3] === 'input_items' && req.method === 'GET') {
     try {
       const rec = responseStore.get(apiOwner, id);
@@ -807,8 +815,7 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
   const finishStreamError = (msg) => {
     console.error(`[doubao-proxy] chat 流式中途失败：${String(msg || '').slice(0, 200)}`);
     if (metrics) metrics.ok = false;
-    if (!sink.started) return;
-    try { sink.streamError(String(msg || '')); } catch { /* 连接已断 */ }
+    finishChatStreamError(sink, msg, { res });
   };
 
   for (const slot of chatOrder) {
@@ -949,8 +956,11 @@ async function handleModels(req, res) {
 }
 
 /** OpenAI 兼容的按 id 取单个模型；需要鉴权（沿用 authOk）。 */
-async function handleModelRetrieve(req, res, modelId) {
+async function handleModelRetrieve(req, res, rawModelId) {
   if (!requireOpenAIAuth(req, res)) return;
+  let modelId;
+  try { modelId = decodeURIComponent(rawModelId); }
+  catch { return json(res, 400, openaiErrorBody({ message: 'invalid model id', type: 'invalid_request_error', param: 'model', code: 'invalid_request' })); }
   const payload = await currentModelList();
   const model = payload.data.find((m) => m.id === modelId || m.display_name === modelId);
   if (!model) {
@@ -1042,7 +1052,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/v1/responses/compact' && req.method === 'POST') return await handleResponsesCompact(req, res);
     if (url.pathname.startsWith('/v1/responses/')) return await handleResponsesResource(req, res, url);
     if (url.pathname === '/v1/models' && req.method === 'GET') return await handleModels(req, res);
-    if (url.pathname.startsWith('/v1/models/') && req.method === 'GET') return await handleModelRetrieve(req, res, decodeURIComponent(url.pathname.slice('/v1/models/'.length)));
+    if (url.pathname.startsWith('/v1/models/') && req.method === 'GET') return await handleModelRetrieve(req, res, url.pathname.slice('/v1/models/'.length));
     if (url.pathname === '/v1/messages/count_tokens' && req.method === 'POST') {
       let cp = null; try { cp = JSON.parse((await readBody(req)).toString('utf8')); } catch {}
       const ctText = cp ? (anthropicToAcpPrompt(cp) + JSON.stringify(cp.tools || [])) : '';
