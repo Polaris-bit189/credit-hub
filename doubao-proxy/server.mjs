@@ -1,0 +1,609 @@
+#!/usr/bin/env node
+/**
+ * 豆包直连反代（Anthropic Messages 兼容），端口 8791
+ *
+ * 基于 dsh-connect-doubao-cli 的直连协议（lib/direct-api.js + lib/direct-auth.js）：
+ * 用豆包 App 扫码登录的 Cookie 直接请求 /chat/completion SSE，再换算成 Anthropic 的
+ * /v1/messages 响应（含 tool use 文本标签协议）。
+ *
+ * 多账号：每个账号一个 state 文件（doubao-auth-<slot>.json），请求轮询 / 故障转移。
+ * 登录：GET /login/start?slot=1 返回二维码 data URL；GET /login/poll?slot=1&loginId=...
+ *
+ * 无额外依赖，只用 Node 内置模块 + 同目录的直连模块。
+ */
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import crypto from 'node:crypto';
+import { createDirectAuth } from './direct-auth.js';
+import { createDirectClient, parseActionBarModels, DIRECT_BOT_ID } from './direct-api.js';
+import { fetchDoubaoCredit } from './credit.js';
+import { createAcpRunner, toBridgeTools, buildToolGuide } from './acp-runner.js';
+import { initProfiles, listAcpAccounts, markCooldown, clearBalanceCache, startCliLogin, waitQrPath, cancelCliLogin, loginInProgress, readProfile } from './cli-profiles.mjs';
+import { estimateTokens } from '../lib/tokens.mjs';
+import { isTooLong } from '../lib/upstream-errors.mjs';
+import { anthropicToAcpPrompt, anthropicToDoubaoPrompt, doubaoTextToAnthropicBlocks, buildAcpPrompt, DOUBAO_INPUT_CHAR_LIMIT, DOUBAO_CLI_OVERHEAD_RESERVE } from './messages-format.mjs';
+import { cliLoginPage } from './cli-login-page.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CONFIG_PATH = process.env.DOUBAO_PROXY_CONFIG || path.join(__dirname, 'doubao-config.json');
+// 数据目录（账号态 / CLI profiles）：默认就是本目录；测试或隔离部署可用 DOUBAO_PROXY_DATA 指到别处
+const DATA_DIR = process.env.DOUBAO_PROXY_DATA || __dirname;
+
+function loadCfg() {
+  try { return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch { return { listen: '127.0.0.1:8791', apiKey: 'doubao-local-key', slots: 2 }; }
+}
+const cfg = loadCfg();
+const SLOT_COUNT = Math.max(1, Number(cfg.slots) || 2);
+initProfiles(SLOT_COUNT); // 建 cli-profiles/slot-*/ 目录（ACP 多账号用）
+const slots = []; // index 1..SLOT_COUNT
+for (let i = 1; i <= SLOT_COUNT; i++) {
+  const statePath = path.join(DATA_DIR, `doubao-auth-${i}.json`);
+  // 测试隔离模式（DOUBAO_PROXY_DATA 指向临时目录）：不读本机浏览器 Cookie / 本机 CLI 登录态，
+  // 否则隔离实例会借着宿主真实 Cookie 真打豆包外网（慢且消耗真实额度）
+  const isolated = !!process.env.DOUBAO_PROXY_DATA;
+  const auth = createDirectAuth({
+    statePath,
+    getConfig: () => ({ checkinCookie: '' }),
+    ...(isolated ? { discoverCookie: async () => undefined, loadCliSession: () => undefined, queryCliDevice: () => undefined } : {}),
+  });
+  const slot = { index: i, statePath, auth, client: null, models: null, modelsAt: 0 };
+  slot.client = createDirectClient({ auth, findModel: (id) => slotFindModel(slot, id) });
+  slots.push(slot);
+}
+
+function slotFindModel(slot, id) {
+  const models = slot.models || [];
+  return models.find((m) => m.id === id || m.name === id);
+}
+
+let rr = 0;
+let balanceOrder = null; // slot 数组，按余额降序（异步刷新）
+async function refreshBalanceOrder() {
+  try {
+    const rows = await Promise.all(slots.map(async (slot) => {
+      try {
+        const cookie = await slot.auth.resolveCookie();
+        if (!cookie) return { slot, balance: -1 };
+        const amount = await fetchDoubaoCredit({ cookie, timeoutMs: 8000 });
+        return { slot, balance: Number.isFinite(amount) ? amount : -1 };
+      } catch { return { slot, balance: -1 }; }
+    }));
+    balanceOrder = rows.filter((r) => r.balance >= 0).sort((a, b) => b.balance - a.balance).map((r) => r.slot);
+  } catch { balanceOrder = null; }
+}
+async function pickSlot() {
+  // 优先按余额从多到少（同步快照）；快照缺失时才轮询。resolveCookie 是异步的，必须 await 才知道是否真的已登录
+  if (balanceOrder && balanceOrder.length > 0) {
+    for (const slot of balanceOrder) {
+      try { if (await slot.auth.resolveCookie()) return slot; } catch {}
+    }
+  }
+  for (let k = 0; k < SLOT_COUNT; k++) {
+    const slot = slots[(rr + k) % SLOT_COUNT];
+    rr = (rr + 1) % SLOT_COUNT;
+    try { if (await slot.auth.resolveCookie()) return slot; } catch {}
+  }
+  return slots[0];
+}
+// 启动后异步刷新余额序（不阻塞 listen），之后每 5 分钟刷新
+refreshBalanceOrder();
+const balanceTimer = setInterval(refreshBalanceOrder, 5 * 60 * 1000); balanceTimer.unref?.();
+
+// ---- ACP / Task 模式通道（扣积分）：带 tools 的请求走豆包 CLI 的 Task 会话 + MCP 工具注入 ----
+const ACP_WORKSPACE = process.env.DOUBAO_ACP_WORKSPACE || 'D:/project/edu';
+const acpRunner = createAcpRunner({
+  getConfig: () => ({ workspace: ACP_WORKSPACE, permissionMode: 'bypass_permissions', timeoutSeconds: 600 }),
+  log: { warn: (m) => console.error('[acp]', String(m).slice(0, 400)) },
+});
+let acpEnabled = true;
+try {
+  const { existsSync } = await import('node:fs');
+  const cliExe = process.platform === 'win32' && process.env.LOCALAPPDATA
+    ? path.join(process.env.LOCALAPPDATA, 'doubao_cli', 'app', 'current', 'doubao.exe')
+    : '';
+  acpEnabled = !!cliExe && existsSync(cliExe);
+} catch { acpEnabled = false; }
+if (acpEnabled) console.log('[doubao-proxy] ACP Task 通道已启用（扣积分，带 tools 的请求走 MCP 注入）');
+else console.log('[doubao-proxy] ACP 未启用（未找到 doubao CLI），带 tools 的请求回退 Chat 模式');
+
+async function ensureModels(slot, force = false) {
+  if (slot.models && !force && nowMs() - slot.modelsAt < 600000) return slot.models;
+  const { models, error } = await slot.client.fetchModels();
+  if (models && models.length) { slot.models = models; slot.modelsAt = nowMs(); return models; }
+  return slot.models || [];
+}
+function nowMs() { return Date.now(); }
+
+function json(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) });
+  res.end(body);
+}
+function readBody(req) {
+  return new Promise((resolve, reject) => { const c = []; req.on('data', (x) => c.push(x)); req.on('end', () => resolve(Buffer.concat(c))); req.on('error', reject); });
+}
+function authOk(req) {
+  const expected = cfg && cfg.apiKey;
+  if (!expected) return false;
+  const key = req.headers['x-api-key'] || (req.headers['authorization'] || '').replace(/^Bearer\s+/i, '');
+  return key === expected;
+}
+
+function sendSse(res, ev, data) {
+  res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+/** 上下文超长识别 / token 估算已统一到 ../lib/upstream-errors.mjs 与 ../lib/tokens.mjs */
+
+/** 清掉某账号的余额缓存（失败后下轮重新查余额）。 */
+function clearAccountBalanceCache(key) {
+  if (!key) return;
+  if (key === 'default') { clearBalanceCache('default'); return; }
+  const m = /^slot-(\d+)$/.exec(String(key));
+  if (m) clearBalanceCache(Number(m[1]));
+}
+
+/** ACP 多账号候选：已登录的豆包 CLI 账号（默认 profile + 各 slot profile），按余额降序，跳过冷却中的。 */
+async function acpAccountCandidates(preferredKey = '') {
+  const all = await listAcpAccounts(SLOT_COUNT);
+  const now = Date.now();
+  const byBalance = (a, b) => (b.balance ?? -1) - (a.balance ?? -1);
+  const usable = all.filter((a) => a.loggedIn && !(a.cooldownUntil && a.cooldownUntil > now)).sort(byBalance);
+  if (preferredKey) {
+    const i = usable.findIndex((a) => (a.key || 'default') === preferredKey);
+    if (i > 0) { const [hit] = usable.splice(i, 1); usable.unshift(hit); }
+  }
+  if (usable.length > 0) return usable;
+  const logged = all.filter((a) => a.loggedIn).sort(byBalance);
+  if (logged.length > 0) return [logged[0]]; // 全部冷却中：拿余额最高的兜底
+  return [{ key: '', env: undefined }];      // 一个都没登录：仍按默认 profile 试一次（保持旧行为）
+}
+
+/** 带 tools 的请求走 ACP Task 通道（豆包 CLI，扣积分，MCP 工具注入） */
+async function handleAcpMessages(req, res, payload) {
+  let clientGone = false;
+  req.on('close', () => { clientGone = true; });
+
+  const toolsJson = JSON.stringify(payload.tools || []);
+  const guide = buildToolGuide(toBridgeTools(payload.tools || []));
+  const promptText = payload.__acpPrompt || '';
+  // 豆包 ACP 不回传 token 用量：按请求/响应文本做本地估算，至少让客户端有数可显。
+  const inputEstimate = estimateTokens(promptText + guide + toolsJson) || 1;
+
+  let nextIndex = 0;   // 下一个可用 content block 下标
+  let openType = null; // 当前打开的块类型：'thinking' | 'text' | null
+  let openIndex = -1;
+  let sseStarted = false;
+  let streamedText = '';
+  let streamedThought = '';
+
+  // 流式响应头延迟到「第一次要写内容」时才发：这样上游在开流前报错（如上下文超长）还能返回 400。
+  const startSse = () => {
+    if (sseStarted || !payload.stream) return;
+    sseStarted = true;
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });
+    try { res.socket?.setNoDelay?.(true); } catch {}
+    sendSse(res, 'message_start', { type: 'message_start', message: { id: 'msg_' + crypto.randomBytes(8).toString('hex'), type: 'message', role: 'assistant', model: payload.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: inputEstimate, output_tokens: 0 } } });
+  };
+  const closeOpenBlock = () => {
+    if (openType === null) return;
+    sendSse(res, 'content_block_stop', { type: 'content_block_stop', index: openIndex });
+    openType = null;
+  };
+  const ensureBlock = (type) => {
+    if (openType === type) return;
+    closeOpenBlock();
+    openIndex = nextIndex++;
+    openType = type;
+    sendSse(res, 'content_block_start', { type: 'content_block_start', index: openIndex, content_block: type === 'thinking' ? { type: 'thinking', thinking: '' } : { type: 'text', text: '' } });
+  };
+
+  const baseTask = {
+    prompt: promptText,
+    model: String(payload.model || ''),
+    // Claude Code 开了 thinking 就把推理强度提一档，否则维持 low
+    effort: payload.metadata?.effort || (payload.thinking && payload.thinking.type !== 'disabled' ? 'medium' : 'low'),
+    tools: payload.tools || [],
+    guide,
+    system: payload.system,
+    messages: payload.messages || [],
+    onThought: (d) => {
+      if (!payload.stream || clientGone || !d) return;
+      startSse();
+      ensureBlock('thinking');
+      sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: openIndex, delta: { type: 'thinking_delta', thinking: d } });
+      streamedThought += d;
+    },
+    onText: (d) => {
+      if (!payload.stream || clientGone || !d) return;
+      startSse();
+      ensureBlock('text');
+      sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: openIndex, delta: { type: 'text_delta', text: d } });
+      streamedText += d;
+    },
+  };
+
+  // 恢复挂起会话（messages 里带 tool_result）时沿用原账号，不换号
+  const lastMsg = Array.isArray(payload.messages) && payload.messages.length > 0 ? payload.messages[payload.messages.length - 1] : null;
+  const resuming = !!(lastMsg && Array.isArray(lastMsg.content) && lastMsg.content.some((b) => b && b.type === 'tool_result'));
+  const preferred = String(req.headers['x-doubao-account'] || '').trim();
+  const candidates = resuming ? [{ key: '', env: undefined }] : await acpAccountCandidates(preferred);
+  const tried = [];
+  let outcome = null;
+  let usedKey = '';
+  for (const acct of candidates) {
+    if (clientGone) return;
+    // 流式响应在 runTask 里就可能开始写（onText→startSse），所以账号头要在尝试前就设好
+    try { if (!res.headersSent) res.setHeader('x-doubao-account', acct.key || 'default'); } catch {}
+    let out;
+    try { out = await acpRunner.runTask({ ...baseTask, env: acct.env, accountKey: acct.key }); }
+    catch (e) { out = { type: 'error', message: String(e?.message || e) }; }
+    if (out && out.type !== 'error') { usedKey = out.accountKey || acct.key || 'default'; console.error('[acp] 200 <- 账号 ' + usedKey); }
+    outcome = out;
+    if (out?.type !== 'error') break;
+    const failKey = out?.accountKey || acct.key || '';
+    const msg = String(out.message || '');
+    // 上下文超长交给客户端压缩后重试；已经流式输出过内容的请求也不能再换账号重来
+    if (isTooLong(msg) || /模型拒绝/.test(msg) || sseStarted) break;
+    if (failKey) markCooldown(failKey, 60 * 1000);
+    clearAccountBalanceCache(failKey);
+    tried.push(`${failKey || 'default'}: ${msg.slice(0, 160)}`);
+    console.error(`[acp] 账号 ${failKey || 'default'} 失败，尝试下一个：${msg.slice(0, 160)}`);
+  }
+  if (clientGone) return;
+  const acctLabel = (outcome && outcome.accountKey) || usedKey || 'default';
+  try { if (!res.headersSent) res.setHeader('x-doubao-account', acctLabel); } catch {}
+
+  if (outcome.type === 'error') {
+    const msg = String(outcome.message || '');
+    // 上下文超长：返回 Anthropic 400 invalid_request_error，Claude Code 收到 "prompt is too long" 会自动压缩再重试
+    if (isTooLong(msg)) {
+      const m = `prompt is too long: ${msg.slice(0, 200)}`;
+      try { fs.appendFileSync(path.join(__dirname, '..', 'logs', 'pool-errors.log'), new Date().toISOString() + ' [doubao] toollong ' + m + '\n'); } catch {}
+      return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: m } });
+    }
+    const errMsg = tried.length > 0 ? `所有豆包账号都失败: ${tried.join(' | ')}` : (msg || 'doubao ACP error');
+    if (payload.stream) {
+      startSse();
+      closeOpenBlock();
+      sendSse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { input_tokens: inputEstimate, output_tokens: estimateTokens(streamedText + streamedThought) } });
+      sendSse(res, 'message_stop', { type: 'message_stop' });
+      res.end();
+    } else {
+      json(res, 502, { type: 'error', error: { type: 'upstream_error', message: errMsg } });
+    }
+    return;
+  }
+
+  // 文本/思考：流式已实时发过就不重复；非流式统一拼在 blocks 里
+  const finalThought = payload.stream ? '' : (outcome.thought || streamedThought || '');
+  const finalText = payload.stream ? '' : (outcome.text || streamedText || '');
+  const blocks = [];
+  if (finalThought) blocks.push({ type: 'thinking', thinking: finalThought, signature: '' });
+  if (finalText) blocks.push({ type: 'text', text: finalText });
+  for (const c of outcome.calls || []) {
+    blocks.push({ type: 'tool_use', id: c.id, name: c.name, input: c.input || {} });
+  }
+  if (blocks.length === 0) blocks.push({ type: 'text', text: '' });
+  const hasTool = blocks.some((b) => b.type === 'tool_use');
+  const outputEstimate = estimateTokens((outcome.text || streamedText || '') + (outcome.thought || streamedThought || '') + JSON.stringify(outcome.calls || []));
+  const usage = { input_tokens: inputEstimate, output_tokens: outputEstimate };
+
+  if (payload.stream) {
+    startSse();
+    closeOpenBlock();
+    for (const b of blocks) {
+      if (b.type === 'tool_use') {
+        const idx = nextIndex++;
+        sendSse(res, 'content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'tool_use', id: b.id, name: b.name, input: {} } });
+        sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'input_json_delta', partial_json: JSON.stringify(b.input) } });
+        sendSse(res, 'content_block_stop', { type: 'content_block_stop', index: idx });
+      }
+    }
+    sendSse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: hasTool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage });
+    sendSse(res, 'message_stop', { type: 'message_stop' });
+    res.end();
+    return;
+  }
+
+  json(res, 200, {
+    id: 'msg_' + crypto.randomBytes(8).toString('hex'), type: 'message', role: 'assistant', model: payload.model,
+    content: blocks, stop_reason: hasTool ? 'tool_use' : 'end_turn', stop_sequence: null,
+    usage,
+  });
+}
+
+async function handleMessages(req, res) {
+  if (!authOk(req)) return json(res, 401, { type: 'error', error: { type: 'authentication_error', message: 'invalid doubao api key' } });
+  let payload;
+  try { payload = JSON.parse((await readBody(req)).toString('utf8')); } catch { return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: 'invalid json' } }); }
+
+  const hasTools = Array.isArray(payload.tools) && payload.tools.length > 0;
+  if (hasTools && acpEnabled) {
+    // 带 tools 的请求直走 ACP Task 通道（用户以长任务为主：Task 模式工具调用可靠、上下文另有截断兜底）
+    // 无 tools 的请求走下面的直连 Chat（快、不扣积分）。
+    // 豆包上游按字符卡上限（≈262144）：超过时从最旧的消息开始丢弃历史，而不是回 400 逼 Claude Code 整段压缩。
+    // 预算还要扣掉工具引导语、MCP 工具 schema，以及豆包 CLI 自身的 system prompt 等不可控开销。
+    const toolsJson = JSON.stringify(payload.tools || []);
+    const guide = buildToolGuide(toBridgeTools(payload.tools || []));
+    const charBudget = Math.max(8000, DOUBAO_INPUT_CHAR_LIMIT - DOUBAO_CLI_OVERHEAD_RESERVE - guide.length - toolsJson.length);
+    const built = buildAcpPrompt(payload, { maxChars: charBudget });
+    payload.__acpPrompt = built.prompt;
+    if (built.truncated) {
+      payload.__acpTruncated = { droppedChars: built.droppedChars, promptChars: built.prompt.length, budget: charBudget };
+      try { fs.appendFileSync(path.join(__dirname, '..', 'logs', 'pool-errors.log'), new Date().toISOString() + ` [doubao] truncated droppedChars=${built.droppedChars} promptChars=${built.prompt.length} budget=${charBudget}\n`); } catch {}
+    }
+    return await handleAcpMessages(req, res, payload);
+  }
+
+  // 无 tools：直连 Chat 通道
+  await runChatChannel(req, res, payload);
+}
+
+async function runChatChannel(req, res, payload, { fallback = false } = {}) {
+  // 直连 Chat 通道（Cookie 直连 /chat/completion SSE，工具走 <dsh_tool_call> 文本标签协议）
+  // Chat 通道（不带 tools）：按余额顺序依次试三个账号槽，失败就换下一个账号
+  // 直连同样按字符预算裁剪旧历史（豆包上游上限 ~262144 字符），不再依赖 ACP 的截断兜底。
+  const chatBudget = Math.max(8000, DOUBAO_INPUT_CHAR_LIMIT - DOUBAO_CLI_OVERHEAD_RESERVE);
+  const prompt = anthropicToDoubaoPrompt(payload, { maxChars: chatBudget });
+  const effort = payload.metadata?.effort || 'medium';
+  const wantModel = String(payload.model || 'auto');
+  const preferred = String(req.headers['x-doubao-account'] || '').trim();
+  const chatOrder = (balanceOrder && balanceOrder.length > 0)
+    ? [...balanceOrder, ...slots.filter((s) => !balanceOrder.includes(s))]
+    : [...slots];
+  if (preferred) {
+    const pi = chatOrder.findIndex((s) => (`slot-${s.index}` === preferred) || (s.index === 1 && preferred === 'default'));
+    if (pi > 0) { const [hit] = chatOrder.splice(pi, 1); chatOrder.unshift(hit); }
+  }
+  const chatTried = [];
+  let text = '';
+  let thought = '';
+  let chatOk = false;
+  let chatUsed = '';
+  for (const slot of chatOrder) {
+    let hasCookie = false;
+    try { hasCookie = !!(await slot.auth.resolveCookie()); } catch {}
+    if (!hasCookie) { chatTried.push(`slot${slot.index}: 未登录`); continue; }
+    const models = await ensureModels(slot);
+    const e = models.find((m) => m.id === wantModel) || models.find((m) => m.isDefault) || models[0];
+    if (!e) { chatTried.push(`slot${slot.index}: 模型目录为空`); continue; }
+    let attemptText = '';
+    let attemptThought = '';
+    let outcome;
+    try {
+      outcome = await slot.client.runTask({
+        prompt, model: e, modelEntry: e, effort,
+        timeoutMs: 180000,
+        onText: (d) => { attemptText += d; },
+        onThought: (d) => { attemptThought += d; },
+      });
+    } catch (err) {
+      outcome = { ok: false, errors: [String(err?.message || err)], code: '' };
+    }
+    if (outcome.ok) {
+      chatOk = true;
+      chatUsed = `slot-${slot.index}`;
+      text = outcome.text ?? attemptText;
+      thought = attemptThought;
+      console.error(`[doubao-proxy] 200 chat <- slot${slot.index} (${e.id})`);
+      break;
+    }
+    chatTried.push(`slot${slot.index}: ${(outcome.errors || []).join('; ').slice(0, 120)}`);
+  }
+  if (!chatOk) {
+    if (fallback) return false; // 直连失败不写响应，交给 ACP 兜底
+    if (preferred) { try { if (!res.headersSent) res.setHeader('x-doubao-account', preferred); } catch {} }
+    json(res, 502, { type: 'error', error: { type: 'upstream_error', message: chatTried.length ? `所有豆包账号都失败: ${chatTried.join(' | ')}` : 'doubao error' } });
+    return true;
+  }
+  try { if (!res.headersSent) res.setHeader('x-doubao-account', chatUsed || 'slot-1'); } catch {}
+
+  const blocks = doubaoTextToAnthropicBlocks(text);
+  if (thought) blocks.unshift({ type: 'thinking', thinking: thought, signature: '' });
+  const hasTool = blocks.some((b) => b.type === 'tool_use');
+  // 豆包直连也不回传 token 用量：按文本长度估算
+  const chatUsage = { input_tokens: estimateTokens(prompt) || 1, output_tokens: estimateTokens(text + thought) };
+  if (payload.stream) {
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });
+    sendSse(res, 'message_start', { type: 'message_start', message: { id: 'msg_' + crypto.randomBytes(8).toString('hex'), type: 'message', role: 'assistant', model: payload.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: chatUsage.input_tokens, output_tokens: 0 } } });
+    let idx = 0;
+    for (const b of blocks) {
+      if (b.type === 'thinking' && b.thinking) {
+        sendSse(res, 'content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'thinking', thinking: '' } });
+        sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'thinking_delta', thinking: b.thinking } });
+        sendSse(res, 'content_block_stop', { type: 'content_block_stop', index: idx });
+        idx++;
+      } else if (b.type === 'text' && b.text) {
+        sendSse(res, 'content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'text', text: '' } });
+        sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'text_delta', text: b.text } });
+        sendSse(res, 'content_block_stop', { type: 'content_block_stop', index: idx });
+        idx++;
+      } else if (b.type === 'tool_use') {
+        sendSse(res, 'content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'tool_use', id: b.id, name: b.name, input: {} } });
+        sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'input_json_delta', partial_json: JSON.stringify(b.input) } });
+        sendSse(res, 'content_block_stop', { type: 'content_block_stop', index: idx });
+        idx++;
+      }
+    }
+    sendSse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: hasTool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: chatUsage });
+    sendSse(res, 'message_stop', { type: 'message_stop' });
+    res.end();
+    return true;
+  }
+  json(res, 200, {
+    id: 'msg_' + crypto.randomBytes(8).toString('hex'), type: 'message', role: 'assistant', model: payload.model,
+    content: blocks, stop_reason: hasTool ? 'tool_use' : 'end_turn', stop_sequence: null,
+    usage: chatUsage,
+  });
+  return true;
+}
+
+/** 直连扫码登录（direct-auth）：GET /login/start?slot=1 返回二维码 data URL；/login/poll 轮询；/login/status 查状态 */
+async function handleLogin(req, res, url) {
+  const slotIdx = Number(url.searchParams.get('slot') || '1');
+  const slot = slots[Math.max(0, Math.min(SLOT_COUNT - 1, slotIdx - 1))];
+  if (!slot) return json(res, 404, { error: 'invalid slot' });
+  if (url.pathname === '/login/start') {
+    try {
+      const r = await slot.auth.startLogin();
+      return json(res, 200, { slot: slot.index, loginId: r.loginId, qrDataUrl: r.qrDataUrl, expiresAt: r.expiresAt, status: r.status, message: r.message });
+    } catch (e) { return json(res, 500, { error: String(e?.message || e) }); }
+  }
+  if (url.pathname === '/login/poll') {
+    const loginId = url.searchParams.get('loginId');
+    const r = await slot.auth.pollLogin(loginId);
+    return json(res, 200, r);
+  }
+  if (url.pathname === '/login/status') {
+    const s = slot.auth.status();
+    return json(res, 200, { slot: slot.index, ...s });
+  }
+  // 风控二次验证（2046 MFA）：登录会话存在某个 slot 的内存里，不知道是哪个就逐个试，命中的那个会成功
+  if (url.pathname === '/login/send-code') {
+    const loginId = url.searchParams.get('loginId') || '';
+    let last = null;
+    for (const s of slots) {
+      try { const r = await s.auth.sendLoginCode(loginId); return json(res, 200, { ok: true, ...r }); }
+      catch (e) { last = e; }
+    }
+    return json(res, 400, { ok: false, error: String(last?.message || '发送验证码失败') });
+  }
+  if (url.pathname === '/login/verify-code') {
+    const loginId = url.searchParams.get('loginId') || '';
+    const code = url.searchParams.get('code') || '';
+    let last = null;
+    for (const s of slots) {
+      try { const r = await s.auth.verifyLoginCode(loginId, code); return json(res, 200, { ok: true, ...r }); }
+      catch (e) { last = e; }
+    }
+    return json(res, 400, { ok: false, error: String(last?.message || '验证码校验失败') });
+  }
+  return json(res, 404, { error: 'not found' });
+}
+
+/** 管理状态：各账号槽登录情况 */
+async function handleAdminStatus(req, res) {
+  const out = slots.map((s) => { const st = s.auth.status(); return { slot: s.index, loggedIn: st.loggedIn, source: st.source, models: s.models ? s.models.length : 0 }; });
+  json(res, 200, { listen: cfg.listen, slots: out });
+}
+
+/** 模型列表：按当前选中的直连账号槽查豆包模型目录 */
+async function handleModels(req, res) {
+  const slot = await pickSlot();
+  const models = await ensureModels(slot, true);
+  const data = models.map((m) => ({ id: m.id, object: 'model', display_name: m.name, created: 0, owned_by: 'doubao' }));
+  if (data.length === 0) data.push({ id: 'auto', object: 'model', display_name: 'Auto', created: 0, owned_by: 'doubao' });
+  json(res, 200, { object: 'list', data, has_more: false });
+}
+
+async function handleBalances(req, res) {
+  const out = await Promise.all(slots.map(async (slot) => {
+    try {
+      const cookie = await slot.auth.resolveCookie();
+      if (!cookie) return { slot: slot.index, loggedIn: false, remaining: null, error: '未登录' };
+      const amount = await fetchDoubaoCredit({ cookie, timeoutMs: 8000 });
+      return { slot: slot.index, loggedIn: true, remaining: amount, unit: '积分' };
+    } catch (e) {
+      return { slot: slot.index, loggedIn: true, remaining: null, error: String(e?.message || e).slice(0, 120) };
+    }
+  }));
+  json(res, 200, { slots: out });
+}
+
+/** 豆包 CLI（ACP 通道）官方可执行文件路径 */
+function doubaoCliExe() {
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) return path.join(process.env.LOCALAPPDATA, 'doubao_cli', 'app', 'current', 'doubao.exe');
+  return 'doubao';
+}
+
+/** ACP 多账号状态（给 /admin/accounts 看） */
+async function handleAdminAccounts(req, res) {
+  const all = await listAcpAccounts(SLOT_COUNT);
+  // env 是子进程环境变量（含密钥），不对外暴露
+  const accounts = all.map(({ env, ...rest }) => rest);
+  json(res, 200, { accounts });
+}
+
+/** 启动某 slot 的豆包 CLI 扫码登录，返回二维码 data URL */
+async function handleCliLoginStart(req, res, url) {
+  const slot = Math.max(1, Math.min(SLOT_COUNT, Number(url.searchParams.get('slot') || '1')));
+  try {
+    const p0 = readProfile(slot);
+    if (p0.loggedIn) return json(res, 200, { ok: true, slot, loggedIn: true, userId: p0.userId, qrDataUrl: null, message: '已登录' });
+    const r = startCliLogin(slot, doubaoCliExe());
+    const qrPath = r.qrPath || (await waitQrPath(slot, 15000));
+    if (!qrPath) {
+      const p = readProfile(slot);
+      return json(res, 200, { ok: true, slot, loggedIn: p.loggedIn, userId: p.userId, qrDataUrl: null, message: p.loggedIn ? '已登录' : '未获取到二维码（CLI 登录进程可能没起来）' });
+    }
+    let qrDataUrl = null;
+    try { qrDataUrl = 'data:image/png;base64,' + fs.readFileSync(qrPath).toString('base64'); } catch {}
+    const p = readProfile(slot);
+    return json(res, 200, { ok: true, slot, loggedIn: p.loggedIn, userId: p.userId, qrDataUrl, qrPath });
+  } catch (e) {
+    return json(res, 500, { ok: false, slot, error: String(e?.message || e) });
+  }
+}
+
+/** 查某 slot 的 CLI 登录状态；登录成功后把还在跑的 login 进程收掉 */
+function handleCliLoginStatus(req, res, url) {
+  const slot = Math.max(1, Math.min(SLOT_COUNT, Number(url.searchParams.get('slot') || '1')));
+  const p = readProfile(slot);
+  const running = loginInProgress(slot);
+  if (p.loggedIn && running) cancelCliLogin(slot);
+  json(res, 200, { ok: true, slot, loggedIn: p.loggedIn, userId: p.userId, running });
+}
+
+const server = http.createServer(async (req, res) => {
+  // 客户端中途断开时 res.write 会抛 ERR_STREAM_DESTROYED / EPIPE；不监听会变成未捕获异常打崩进程。
+  res.on('error', () => { /* 连接已断开，后续写入的错误忽略 */ });
+  const url = new URL(req.url, 'http://localhost');
+  try {
+    if (url.pathname === '/v1/messages' && req.method === 'POST') return await handleMessages(req, res);
+    if (url.pathname === '/v1/models' && req.method === 'GET') return await handleModels(req, res);
+    if (url.pathname === '/v1/messages/count_tokens' && req.method === 'POST') {
+      let cp = null; try { cp = JSON.parse((await readBody(req)).toString('utf8')); } catch {}
+      const ctText = cp ? (anthropicToAcpPrompt(cp) + JSON.stringify(cp.tools || [])) : '';
+      return json(res, 200, { input_tokens: Math.max(1, estimateTokens(ctText)) });
+    }
+    if (url.pathname.startsWith('/login/') && !url.pathname.startsWith('/login/cli')) return await handleLogin(req, res, url);
+    // /admin/* 需要 apiKey（pool 的 /ui-data 与 checkin.py 会带 x-api-key 调用）
+    if (url.pathname.startsWith('/admin/')) {
+      if (!authOk(req)) return json(res, 401, { error: 'invalid doubao api key' });
+      if (url.pathname === '/admin/status') return await handleAdminStatus(req, res);
+      if (url.pathname === '/admin/balances') return await handleBalances(req, res);
+      if (url.pathname === '/admin/accounts') return await handleAdminAccounts(req, res);
+      if (url.pathname === '/admin/logout' && req.method === 'POST') {
+        const slotIdx = Number(url.searchParams.get('slot') || '1');
+        const slot = slots[Math.max(0, Math.min(SLOT_COUNT - 1, slotIdx - 1))];
+        if (!slot) return json(res, 404, { error: 'invalid slot' });
+        await slot.auth.logout();
+        return json(res, 200, { ok: true, slot: slot.index });
+      }
+      return json(res, 404, { error: 'not found' });
+    }
+    if (url.pathname === '/login/cli' && req.method === 'GET') {
+      const slot = Math.max(1, Math.min(SLOT_COUNT, Number(url.searchParams.get('slot') || '1')));
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(cliLoginPage(slot)); return;
+    }
+    if (url.pathname === '/login/cli/start') return await handleCliLoginStart(req, res, url);
+    if (url.pathname === '/login/cli/status') return handleCliLoginStatus(req, res, url);
+    if (url.pathname === '/login/cli/cancel') { const slot = Math.max(1, Math.min(SLOT_COUNT, Number(url.searchParams.get('slot') || '1'))); cancelCliLogin(slot); return json(res, 200, { ok: true, slot }); }
+    if (url.pathname === '/health') return json(res, 200, { ok: true, slots: slots.length });
+    json(res, 404, { error: 'not found' });
+  } catch (e) {
+    // SSE 已开始响应后 headersSent=true，再调 writeHead 会抛 ERR_HTTP_HEADERS_SENT 打崩进程：这里只收尾。
+    try {
+      if (res.headersSent) { res.end(); } else { json(res, 500, { type: 'error', error: { type: 'api_error', message: String(e?.message || e) } }); }
+    } catch { /* 响应已不可写 */ }
+  }
+});
+
+const [host, portStr] = String(cfg.listen || '127.0.0.1:8791').split(':');
+server.listen(Number(portStr), host, () => {
+  console.log(`[doubao-proxy] 已启动 http://${host}:${portStr} (${SLOT_COUNT} 个账号槽)`);
+  console.log(`[doubao-proxy] 登录: 浏览器打开 http://${host}:${portStr}/login/start?slot=1 扫码`);
+});

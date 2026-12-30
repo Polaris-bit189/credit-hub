@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>credit-hub</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="/ui/styles.css">
+</head><body>
+<div class="app">
+  <nav>
+    <div class="brand">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>
+      <div>
+        <div class="name">credit-hub</div>
+        <div class="sub">额度池</div>
+      </div>
+    </div>
+    <div class="nav-list" id="navList"></div>
+    <button class="btn primary nav-add" id="navAdd">添加账号</button>
+    <div class="nav-foot">
+      <div>base <code>127.0.0.1:8799</code></div>
+      <div>key <code id="keyHint">—</code></div>
+    </div>
+  </nav>
+  <main><div class="wrap" id="root"></div></main>
+</div>
+
+<!-- 添加账号弹窗（骨架；内容由 app.js 按当前源渲染） -->
+<div class="modal-mask" id="acctMask" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="acctTitle">
+    <div class="modal-head">
+      <h2 id="acctTitle">添加账号</h2>
+      <button class="btn ghost" id="acctClose">关闭</button>
+    </div>
+    <div class="src-tabs" id="acctSrcTabs"></div>
+    <div class="src-pane" id="acctSrcPane"></div>
+    <div id="acctExisting"></div>
+  </div>
+</div>
+<script src="/ui/app.js"></script>
+</body></html>

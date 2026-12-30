@@ -1,0 +1,3 @@
+[submodule "workbuddy-api-proxy"]
+	path = workbuddy-api-proxy
+	url = https://github.com/Ka9e12/workbuddy-api-proxy.git

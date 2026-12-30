@@ -1,0 +1,97 @@
+{
+  "_readme": "credit-hub 统一额度池配置示例。复制为 config.json 再填自己的 key；改配置后无需重启（读取带 mtime 缓存）。",
+  "listen": "127.0.0.1:8799",
+  "poolApiKey": "pool-local-key",
+  "defaultRoute": "pool-main",
+  "providers": {
+    "ginka_free": {
+      "type": "anthropic",
+      "baseUrl": "https://api.ginka.cloud",
+      "apiKey": "",
+      "note": "GINKA「GINKA自营-free」分组 Key（仅 08:30-23:00 可用）。留空则跳过"
+    },
+    "workbuddy": {
+      "type": "anthropic",
+      "baseUrl": "http://127.0.0.1:3088/codebuddy/anthropic",
+      "apiKey": "sk-your-workbuddy-gateway-key",
+      "note": "workbuddy-api-proxy 网关，多账号 + 自动签到；apiKey 是它生成的网关令牌",
+      "model": "deepseek-v4.1-flash",
+      "maxContextTokens": 1048576
+    },
+    "doubao": {
+      "type": "anthropic",
+      "baseUrl": "http://127.0.0.1:8791",
+      "apiKey": "doubao-local-key",
+      "truncateOnOverflow": true,
+      "note": "自建豆包直连反代（doubao-proxy，N 个账号槽扫码登录）",
+      "model": "person-deepseek-v4-1-flash-261017"
+    },
+    "loomy": {
+      "type": "openai",
+      "baseUrl": "https://loomyad.xunfei.cn/api/v1",
+      "apiKey": "",
+      "model": "deepseek-v4.1-flash-1214",
+      "note": "讯飞 Loomy（每日积分制，OpenAI 兼容；accountsFile 多账号按余额选号，apiKey 仅作兜底）",
+      "accountsKind": "loomy",
+      "accountsFile": "state/loomy-accounts.json",
+      "extraHeaders": {
+        "x-loomy-client": "loomy-desktop/2.0.0"
+      }
+    },
+    "minimax": {
+      "type": "anthropic",
+      "baseUrl": "https://agent.minimax.cn/mavis/api/v1/llm",
+      "apiKey": "",
+      "model": "MiniMax-M3.1-Flash",
+      "note": "MiniMax Code（每日签到积分，Anthropic 兼容；accountsFile 多账号按余额选号，apiKey 仅作兜底）",
+      "accountsKind": "minimax",
+      "accountsFile": "state/minimax-accounts.json"
+    },
+    "apikey_1": {
+      "type": "anthropic",
+      "baseUrl": "https://api.deepseek.com/anthropic",
+      "apiKey": "",
+      "model": "deepseek-chat",
+      "placeholder": true,
+      "note": "付费兜底 1（Anthropic 兼容端点）：自己填 baseUrl + apiKey + model 三格即生效；baseUrl 写前缀、不含 /v1/messages；apiKey 留空时该槽被跳过，自检不报错"
+    },
+    "apikey_2": {
+      "type": "anthropic",
+      "baseUrl": "https://api.ginka.cloud",
+      "apiKey": "",
+      "model": "deepseek-v4.1-flash-1214",
+      "placeholder": true,
+      "note": "付费兜底 2（同 apikey_1；用不上就留空）"
+    }
+  },
+  "routes": {
+    "pool-main": {
+      "description": "主力：GINKA free(时段) → Loomy(每日积分) → MiniMax(每日积分) → WorkBuddy → 豆包 → 付费兜底 apikey_1/2（未填 key 自动跳过）",
+      "chain": [
+        {
+          "provider": "ginka_free",
+          "model": "deepseek-v4.1-flash-1214",
+          "window": ["08:30", "23:00"]
+        },
+        { "provider": "loomy", "model": "deepseek-v4.1-flash-1214" },
+        { "provider": "minimax", "model": "MiniMax-M3.1-Flash" },
+        { "provider": "workbuddy", "model": "deepseek-v4.1-flash" },
+        { "provider": "doubao", "model": "person-deepseek-v4-1-flash-261017" },
+        { "provider": "apikey_1" },
+        { "provider": "apikey_2" }
+      ]
+    },
+    "pool-fast": {
+      "description": "快速",
+      "chain": [
+        { "provider": "workbuddy", "model": "deepseek-v4.1-flash" }
+      ]
+    },
+    "pool-minimax": {
+      "description": "MiniMax 专用",
+      "chain": [
+        { "provider": "minimax", "model": "MiniMax-M3.1-Flash" }
+      ]
+    }
+  }
+}

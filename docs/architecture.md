@@ -1,0 +1,270 @@
+# credit-hub 架构说明（2026-12 重构后）
+
+## 1. 全局拓扑
+
+```
+                         ┌─► ginka_free        （外部 API，08:30–23:00 免费时段）
+Claude Code ──► pool.mjs (127.0.0.1:8799) ─┼─► workbuddy  :3088  workbuddy-api-proxy（多账号 + 自动签到）
+  Anthropic Messages     │                └─► doubao     :8791  doubao-proxy（ACP Task / Cookie 直连）
+                         └─► /ui、/ui-data、/admin/*（管理页与运维接口）
+```
+
+三个进程都是独立故障域，watchdog（`Startup\credit-hub-watchdog.vbs`）每 30s 探活 `/health`，挂了就拉起。
+pool 是唯一对外（本机）入口，负责**路由、故障转移、冷却、配置**；下游 proxy 只负责**协议适配 + 账号轮换**。
+
+## 2. pool.mjs 分层（本次重构）
+
+过去 `pool.mjs` 460 行把路由、请求处理、冷却状态、配置读写、UI 聚合、签到触发、HTML 路由全塞在一个文件里，
+状态是散落的模块级变量（`cooldown`、`uiCache`、`ginkaMarkFile`），只能黑盒起子进程测。现在拆成：
+
+| 模块 | 职责 | 可单测 |
+|---|---|---|
+| `pool.mjs` | HTTP 入口 / 路由 / `/v1/messages` 编排（约 300 行） | 集成测 |
+| `lib/config.mjs` | 配置加载（mtime+size 缓存，改文件即生效）、**原子写**（tmp+rename）、结构校验 | ✅ |
+| `lib/health.mjs` | Provider 运行时状态：冷却截止时间、成功/失败计数、最近错误、最近延迟 | ✅ |
+| `lib/failover.mjs` | **纯函数**：时间窗口、skipReason、planAttempts（含冷却兜底）、错误分类 | ✅ |
+| `lib/upstream.mjs` | 上游调用：等响应头超时、客户端断开传播、流空闲超时、背压透传 | ✅ |
+| `lib/daily-mark.mjs` | 当日耗尽标记（GINKA free 429），按北京日期，跨天自动失效 | ✅ |
+| `lib/http-util.mjs` | JSON 响应、读请求体（64MB 上限）、鉴权（只认 `poolApiKey`） | ✅ |
+| `lib/logger.mjs` | 异步批量文件日志 + 按大小轮转 | ✅ |
+| `lib/ui-data.mjs` | `/ui-data` 聚合（WorkBuddy / 豆包 / 签到），每路独立 TTL 缓存 + inflight 去重 | 间接 |
+| `lib/tokens.mjs` | 共享 token 估算：`estimateTokens` / `requestText` / `estimateRequestTokens`（pool、豆包共用） | ✅ |
+| `lib/upstream-errors.mjs` | 共享错误文案识别：`TOO_LONG_RE` / `isTooLong` / `parseContextLimit` | ✅ |
+| `lib/context-limits.mjs` | 运行时学到的 provider 上下文上限（too_long 后记 5 分钟 TTL，提前跳过装不下的上游） | ✅ |
+| `lib/openai-adapter.mjs` | 通用 OpenAI Chat Completions 兼容适配器（Anthropic⇄OpenAI，流式/非流式）：provider.type=`openai` 时由 pool 调用，可接火山方舟/智谱/MiniMax 等任何 OpenAI 兼容免费额度 | ✅ |
+| `ui.mjs` | 管理页 HTML（从 `?key=` 或页面表单读入 key 存 localStorage，不再由服务端注入） | — |
+
+### 请求流程（`/v1/messages`）
+
+1. 鉴权 → 读 body（上限 64MB）→ 解析 JSON。
+2. `model` 命中 route 名则用它，否则用 `defaultRoute`。
+3. `planAttempts`：跳过 `no_provider / no_apiKey / outside_window / exhausted / cooldown / context_limited`；
+   若一个可用都没有，则把「仅冷却中」的条目当兜底再试一次（避免冷却叠加时全线 502）；
+   若一个可试条目都没有且其中存在被 `context_limited` 跳过的（哪怕同时还夹着 exhausted/outside_window），直接回 400 让客户端压缩。
+   上下文容量取「`entry.maxContextTokens ?? provider.maxContextTokens` 静态值」与「学到的上限」中更小者，与 `estimateRequestTokens(payload)` 比较。
+4. 按顺序对每个条目 `sendUpstream`（带 `headersMs` 超时 + 客户端断开信号）。
+5. 非 2xx：`classifyUpstreamError` → `{action:'too_long', limit}` 或 `{action:'retry_next', kind, cooldownSeconds}`
+   - 上下文超长 → **不冷却**，记下该 provider 的上限（`contextLimits.observe`，有数字用数字，没有用当前估算值）并**继续试链上下一个 provider**（不同上游窗口不同）；
+     整条链都装不下才回 400 `prompt is too long`（Claude Code 会自动压缩重试）；
+   - 401/402/403 → 冷却 60s；429 → 30s（GINKA free 额外打「当日耗尽」标记）；5xx/其它 → 15s；网络错误/超时 → 30s；
+   - 记录 `health.markFail` 与 `tried`，换下一个条目。
+6. 2xx：`health.markOk` + 延迟，`writeHead` 后 `pipeUpstreamResponse` 原样透传（支持 SSE 与非流式），
+   流空闲超过 `idleMs` 主动 abort 上游并收尾。
+7. 全部失败 → 502，日志写入 `logs/pool-errors.log`（格式与旧版一致）。
+
+### 行为变化（均为兼容性增量）
+
+| 项 | 旧 | 新 |
+|---|---|---|
+| 上游不回响应头 | `fetch` 永久挂起 | `timeouts.headersMs`（默认 600s）超时 → 冷却并换下一个 |
+| 上游开流后卡住 | 永久挂起 | `timeouts.idleMs`（默认 300s）空闲 → abort 上游并结束响应 |
+| 客户端断开 | 上游继续跑（继续扣额度） | `res close` → `AbortController` 取消上游请求 |
+| 响应写入 | 忽略背压 | `res.write` 返回 false 时等 `drain` |
+| 配置写入 | 直接 `writeFileSync`（写一半崩就坏） | tmp + rename 原子写，写前校验 |
+| 配置读取 | 每请求读盘 + JSON.parse | mtime+size 缓存，外部改文件仍然立即生效 |
+| 观测 | 只有 `/admin/status` + 文本日志 | 新增 `GET /admin/metrics`（每 provider 成功/失败次数、最近错误、最近延迟） |
+| 429/5xx 冷却 | 固定秒数 | 遵守上游 `Retry-After`（秒数或 HTTP 日期，夹到 1–3600s），缺失时回落默认值 |
+| 管理面鉴权 | `/admin/*`、`/ui-data` 不校验 key；`authorized` 接受写死的 `pool-local-key` | pool 的 `/admin/*` + `/ui-data` 统一要求配置里的 `poolApiKey`；doubao-proxy 的 `/admin/*` 同样要求各自 `apiKey`；`/ui` 不内嵌 key，页面从 `?key=` 读取并存 localStorage |
+| 上下文超长 | 第一个上游报 too_long 就 400，整条链路截断 | 学上限 + 继续试下一个 provider；整条链都装不下才 400（含 `prompt is too long`） |
+| 日志 | `appendFileSync` 同步写、无限增长 | `lib/logger.mjs`：内存队列 + 异步批量落盘，2–4MB 自动轮转（`.1`/`.2`）；成功访问日志单独写 `logs/pool-access.log` |
+| 豆包账号选择 | `resolveCookie()` 异步当同步用（Promise 恒真，未登录槽也会被选中） | `await resolveCookie()`，未登录槽直接跳过 |
+
+`config.json` 可选新增：
+
+```jsonc
+"timeouts": { "headersMs": 600000, "idleMs": 300000 },          // 缺省即此值；0 表示不限制
+"providers": { "workbuddy": { "maxContextTokens": 1048576 } }   // 可选：静态上下文上限，估算超限时预跳过该 provider
+```
+
+### 端点（与旧版完全兼容，仅新增一个）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/v1/messages` | Anthropic Messages |
+| POST | `/v1/messages/count_tokens` | 本地估算 |
+| GET | `/v1/models` | route 列表 |
+| GET | `/admin/status` | 链路状态（skip / window / cooldown） |
+| GET | `/admin/metrics` | **新增**：Provider 运行时计数 |
+| POST | `/admin/model` | 改模型 / 改 key / 换链路 |
+| POST | `/admin/reset-cooldown` | 清冷却 |
+| POST | `/admin/ginka-mark` | 手动置/清 GINKA 当日耗尽 |
+| GET | `/admin/config` | 脱敏配置 |
+| POST | `/admin/checkin` | 触发 checkin.py |
+| GET | `/ui-data` | 管理页数据 |
+| GET | `/ui` `/` | 管理页 |
+| GET | `/health` | 健康检查 |
+
+## 3. doubao-proxy 数据目录隔离
+
+`doubao-proxy/server.mjs` 的账号态（`doubao-auth-*.json`）与 CLI profiles 目录原先写死在源码目录，测试会读写真实登录态。
+现在支持 `DOUBAO_PROXY_DATA`（默认仍是源码目录，生产行为不变），测试用临时目录启动，整套测试不再依赖网络/真实账号。
+隔离模式下（`DOUBAO_PROXY_DATA` 已设）豆包直连通道不再扫描本机浏览器 Cookie、也不读本机豆包 CLI 登录态，
+否则测试会借宿主真实 Cookie 打外网（单个用例 ~63s 且消耗真实额度）。
+pool.mjs 同理支持 `CREDIT_HUB_DATA`（默认源码目录）隔离 `logs/` 与 `state/`，测试不再往生产 `pool-errors.log` 写 fake_* 记录。
+
+## 4. doubao-proxy 拆文件与死代码清理（M2）
+
+- `doubao-proxy/server.mjs` 从 739 行降到 ~490 行：Anthropic↔豆包提示词/回复纯函数搬到 `messages-format.mjs`
+  （`anthropicToAcpPrompt` / `anthropicToDoubaoPrompt` / `extractJsonValues` / `doubaoTextToAnthropicBlocks` / `HARNESS_FRAMING` / `TOOL_FORCE_FIRST_TURN`），
+  扫码登录页搬到 `cli-login-page.mjs`；`server.mjs` 顶部 import 回来，逻辑逐字不变。
+- 删除 `doubao-proxy/adapter.js`（63KB）与 `doubao-proxy/cli.js`（28KB）：全仓 0 引用（adapter 只引用 cli，未接入 server）。
+- 豆包的 `estimateTokens` 与 `ACP_TOO_LONG_RE` 改为引用 `lib/tokens.mjs` / `lib/upstream-errors.mjs`。
+
+## 5. 测试
+
+- `tests/pool-core.test.mjs`：config / failover / health / daily-mark / upstream / http-util / tokens 单测。
+- `tests/shared-lib.test.mjs`：tokens、upstream-errors、classifyUpstreamError(limit)。
+- `tests/pool-context.test.mjs`：too_long 续试下一个 provider、学到上限后跳过、全链 too_long / context_limited → 400。
+- `tests/pool-timeouts.test.mjs`：真实子进程 + 假上游，验证 header 超时 502、流空闲超时收尾、`/admin/metrics`。
+- `tests/doubao-messages-format.test.mjs`：豆包提示词/标签解析纯函数。
+- 其余测试文件保持通过。`npm test` 共 87 个用例全绿。
+
+## 6. 后续可做（按收益排序）
+
+1. **doubao-proxy 仍是单文件**：m2 已把豆包的消息纯函数与登录页拆出；协议转换、账号轮换与 HTTP 路由仍在一起，
+   可继续拆 `adapter` / `accounts` / `app`，先补纯函数单测再拆。
+2. **计时指标落盘/滚动窗口**：现在 `health.snapshot()` 只有累计计数与最近一次错误，足够看“现在是否健康”，
+   但看不了趋势；可加环形缓冲（最近 N 次延迟）或定时写 `state/metrics.json`。
+3. **上游上下文上限是「学到了才记」**：目前只在撞到 too_long 后记 5 分钟；可结合 `/codebuddyFE/models` 的 `maxInputTokens` 等目录信息预热。
+4. **下游协议适配统一**：三个 proxy 各自实现了一套 Anthropic SSE 拼装，可抽公共 `lib/anthropic-sse.mjs` 复用；token 估算已统一到 `lib/tokens.mjs`。
+## 8. 账号级调度 + 会话粘性（M3 / P2）
+
+- **账号级冷却 + 指数退避**（`lib/health.mjs`）：`markAccountFail(provider, account, {seconds})` 只罚账号（`base*2^(n-1)`，封顶 300s），
+  不动 provider 级冷却；`markFail(provider, {..., account})` 带 account 时同样走账号级（返回实际 `cooldownSeconds`）。
+  `markOk(provider, ms, account)` 清账号退避；`snapshot()[provider].accountCooldowns` 暴露当前冷却中的账号。
+- **会话粘性**（`lib/stickiness.mjs`）：`conversationKey(req, payload)` 取头（`x-conversation-id/x-session-id/x-chat-id/x-thread-id`）>
+  `payload.metadata.user_id` > 首条 user 文本哈希；`createStickiness()` 记 `key → {provider, account}`（TTL 30min，最多 2000 条）。
+- **pool 接线**（`pool.mjs`）：命中粘性的 provider 在 `plan.attempts` 里排到最前（只做排序偏好，不改变可用性）；
+  发送上游时若粘性 provider 与当前条目一致且粘性账号非空，附加 `x-doubao-account: <account>`（provider 可用 `accountHeader` 覆盖头名）；
+  成功 2xx 时按上游回显的 `x-doubao-account` 记录 (`provider, account`)；失败且上游带账号头时只做 `markAccountFail` 并解除该会话账号绑定（`stickiness.set(ck, provider, )`），
+  不带账号头则维持 provider 级冷却；`/admin/metrics` 增 `stickiness: {size}`，`/admin/reset-cooldown` 一并清空粘性表；
+  `pool-access.log` 行尾附 `acct=<acct|-> est=<tokens> ms=<duration>`。
+- **doubao-proxy 部分**（`doubao-proxy/server.mjs`）：读取 `x-doubao-account` 偏好 key，把对应账号排到候选首位
+  （ACP：`acpAccountCandidates(preferredKey)`；Chat：`chatOrder` 里 preferred 对应 slot 提前；`default` 映射 `slot-1`）；
+  任一响应（成功/错误）在 `headersSent` 前设置 `x-doubao-account` 回显实际账号（ACP 首轮尝试前就按候选 key 设置，保证流式也生效）。
+- 测试：`tests/pool-accounts.test.mjs`（6 项：health 账号级/退避/reset、hashCode、conversationKey、markAccountFail）、
+  `tests/pool-accounts-e2e.test.mjs`（5 项：粘性记录+access 日志、同会话带账号头、不同会话不带、reset 清粘性、账号级失败不罚 provider）；
+  `npm test` 共 98 项全绿。
+
+### 8.1 minimax / loomy 多账号自动切号（2026-12-29）
+
+- **`lib/accounts.mjs`** (`createAccountPool`): 给配了 `accountsKind` 的 provider 用的账号池。
+  - `candidates(provider, pv, {preferredKey, isCooled})`：读账号文件（minimax: `state/minimax-accounts.json`，key=`uid`，token=`accessToken`；
+    loomy: `state/loomy-accounts.json`，key=`userId`，token=`session`，文件缺失时回落单号 `loomy-account.json`），并发拉余额（60s 缓存，
+    单号 2.5s 超时，失败沿用旧值/未知按垫底），返回按 `orderCandidates` 排好的候选：冷却中过滤 → 粘性号优先 → 余额降序 → 未知垫底 → 文件顺序。
+    provider 没配 `accountsKind` 或账号文件缺失/没有效 token 时返回 `null`（pool 回落原来的单 key 路径）。
+  - 余额接口：minimax `POST {balanceBase|agent.minimax.cn}/matrix/api/v1/commerce/get_membership_info`（`op_credit_summary.total_remaining_amount`）；
+    loomy `GET {balanceBase|loomy.xunfei.cn}/api/workspace/auth/points-summary`（`data.permanent + data.daily`）。
+  - `ensureFreshToken('minimax', acct)`：`expiresAt` 缺失或 <5 分钟到期时调用 `refreshMiniMaxToken` 并原子写回 `minimax-accounts.json`；
+    `refreshExpiring('minimax', {marginMs:30min})` 供 pool 的 30 分钟定时任务刷新所有临期号。
+  - `snapshot()` 给 `/admin/metrics` 的 `accounts` 字段（各号 key/label/balance/expiresAt，不含 token）；`reset()` 清余额缓存。
+- **pool.mjs**：`handleMessages` 里每个链上条目若 `pv.accountsKind` 则先 `accountPool.candidates(...)`：
+  - `null` → 原有单 key 路径（doubao/workbuddy/ginka 不变，含 `x-doubao-account` 头回显逻辑）。
+  - `[]`（有账号但都在冷却）→ `tried: provider no_account`，换下一个 provider。
+  - 否则**逐号尝试**：发请求前 minimax `ensureFreshToken`（失败只罚该号）；非 2xx 且 `too_long` → 记上限并跳到下一个 provider；
+    minimax 401 且未重试过 → 强制刷新一次原地重试；其余 401/402/403/429/5xx → 只 `markAccountFail(provider, key)`、解除该会话对该号粘性、
+    继续试下一个号（所有号都失败才继续下一个 provider）；网络错误仍是 provider 级 `markFail` 并跳到下一个 provider。
+    成功 → `markOk(provider, ms, key)`、`stickiness.set(ck, provider, key)`、access log `acct=<key>`。
+  - `refreshMinimaxTokens()`：每 30 分钟（+ 启动时）调 `accountPool.refreshExpiring('minimax')`，**不再**把某个号的 token 写回
+    `config.providers.minimax.apiKey`（该字段只作账号文件不可用时的单 key 兜底）。
+  - `/admin/metrics` 增 `accounts: accountPool.snapshot()`；`/admin/reset-cooldown` 一并 `accountPool.reset()`。
+- **config.json**：`providers.minimax` / `providers.loomy` 增 `accountsKind` + `accountsFile`；可选 `balanceBase`、`balanceTtlMs`（测试/自建中转用）。
+- 测试：`tests/pool-multi-account.test.mjs`（9 项：orderCandidates 纯函数 2 + e2e 按余额选号、账号级失败换号并落下一个 provider、
+  全冷却 no_account、粘性优先于余额翻转、loomy openai 选号、loomy 402 冷却、metrics accounts 不泄 token）；`npm test` 共 110 项全绿。
+
+## 7. 上下文窗口对齐（WorkBuddy 小上限后端 + 客户端窗口）
+
+- **WorkBuddy 11115 小上限后端重放**（`workbuddy-api-proxy/src/services/codebuddy/api.js`）：
+  同一个 `deepseek-v4.1-flash` 模型名后面有 100k 与 1M 两套上下文上限的后端在轮转；
+  收到 `prompt is too long: N > 100000 maximum`（上限 < 1M）时**同请求原地重放**（默认 2 次，`CODEBUDDY_SMALL_CONTEXT_RETRIES` 可调，不换号），
+  大概率落到 1M 后端；真正 `> 1048576 maximum` 不重放。测试：`tests/codebuddy-small-context-retry.test.js`。
+- **客户端窗口对齐**（`~/.claude/settings.json`，非仓库文件）：
+  Claude Code 对带 `[1m]` 后缀的模型固定按 1M 算窗口（会无视 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`），
+  所以走 8799 时应写 `ANTHROPIC_MODEL=pool-main`（不要 `[1m]`）并设 `CLAUDE_CODE_MAX_CONTEXT_TOKENS=200000`，让它按 20 万提前自动压缩。
+  **现状（2026-12-29 14:58 后）**：settings.json 的 `ANTHROPIC_BASE_URL` 是 `http://127.0.0.1:8318`（cli-proxy-api），
+  模型 `deepseek/deepseek-v4.1-flash`，`CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000`——当前没有经过 8799；
+  要回到 8799 需改 `ANTHROPIC_BASE_URL=http://127.0.0.1:8799` 并改用 `pool-main`。**改动需重启 Claude Code 生效**。
+
+## 10. 豆包通道调整（2026-12-29）
+
+- pool config 的 `providers.doubao.maxContextTokens` 已去掉：小请求豆包不再被 `context_limited` 预跳过，前面全挂时能兜底。
+- `doubao-proxy/server.mjs`：**带 tools 的请求先走直连 Chat 通道**（Cookie `/chat/completion` SSE，工具走 `<dsh_tool_call>` 文本标签协议，~4s/次），
+  直连失败（超长/错误）才回落 ACP Task 通道（豆包 CLI，~13s，有 262144 字符截断兜底）。无 tools 仍走直连。
+  `runChatChannel(req,res,payload,{fallback})` 抽成函数：`fallback:true` 时失败不写响应返回 false 交给 ACP；否则写 502。
+- 实测：带 tools 请求 4.3s 返回 `tool_use`（Bash），多轮 tool_result 回传正常（4.0s）；8799 端到端在 loomy/minimax/workbuddy 冷却时兜底到 doubao 200（3.6s）。
+
+## 9. Loomy 接入（2026-12-29）
+
+- Loomy（讯飞）有 **OpenAI 兼容**的推理端点：`POST https://loomyad.xunfei.cn/api/v1/chat/completions`，
+  鉴权 `Authorization: Bearer <session>` + `X-Loomy-Client: loomy-desktop/2.0.0`；模型目录的 `protocol` 是 `openai_chat`。
+- `config.json` 新增 provider `loomy`：`{type:"openai", baseUrl:"https://loomyad.xunfei.cn/api/v1", apiKey:<session>, model:"Hy4-Flash", extraHeaders:{"x-loomy-client":"loomy-desktop/2.0.0"}}`；
+  `pool-main` 顺序：`ginka_free → loomy → workbuddy → doubao`。
+- 登录：`loomy-login-server.mjs`（127.0.0.1:8798）提供 `/loomy/sms`（短信验证码，HMAC 签名，替代微信扫码）、
+  `/loomy/login`+`/loomy/callback`（微信扫码，官网回调要握手 cookie，通常不可用）、`/loomy/status`。
+  登录成功存 `state/loomy-account.json` 并追加到 `state/loomy-accounts.json`（支持多账号），`ui-data` 读取多账号显示积分。
+- 每日签到：`POST https://loomy.xunfei.cn/api/workspace/points/daily-check-in {businessDate}`（本地脚本 `loomy-checkin.mjs`）。
+- UI 新增 Loomy 卡片（积分/模型切换/签到状态）与链路项。
+
+## 11. 豆包 ACP 移除（2026-12-29 精简为纯直连）
+
+- 删除 doubao-proxy 的 ACP 通道：acp-client.js / acp-runner.js / mcp-stdio-server.js / tool-bridge.js / cli-profiles.mjs / cli-login-page.mjs 及对应测试；
+  server.mjs 只剩直连 Chat 通道（Cookie /chat/completion SSE + <dsh_tool_call> 文本标签），带不带 tools 同一通道。
+  /login/cli/* 端点返回 410（/login/cli/status 保留兼容）；/admin/accounts 改为直连槽状态。
+  anthropicToDoubaoPrompt 加 maxChars 字符预算（trimForCharBudget）自截断旧历史。
+  备份：.superpowers/sdd/credit-hub-m3/before/doubao-acp-backup/。
+
+## 12. 每日自检 + 自修（2026-12-30）
+
+- **`lib/selfcheck.mjs`**：`createSelfcheck({ getCfg, describeRoutes, stateDir, collectUiData, probeProvider, repairers, fetchImpl, now })`
+  → `{ run, latest, due, listFiles }`。`run({ probe, reason, repair })` 依次检查：配置可读 / 链路 provider 存在 / 凭据齐全 /
+  每条路由的可用性（skip 原因）/ 本机下游 `127.0.0.1:*` `/health` / 下游账号摘要（workbuddy·doubao·loomy·minimax·签到）/
+  各 provider 上游探活（直接打 `max_tokens:1`，不写 health 状态；当日 exhausted 或窗口外记 skip；
+  多账号 provider 按余额序逐个账号试，任一成功即 ok，全失败时 detail 带各号错误）。
+  结果写 `state/selfcheck-YYYY-MM-DD.json`（同日重跑覆盖），保留最近 14 份自动清理。
+- **自修阶段（repair pass）**：检查之后（`opts.repair !== false` 且接了 `repairers`）按检查结果执行修复钩子，
+  修复成功会复检受影响项（routes / accounts / downstream / 指定 provider 探活），动作与结果写进报告
+  `repairs: [{id, action, ok, detail, at}]` 与 `repaired: boolean`：
+  1. `resetCooldown(provider)` —— 路由里该 provider 在冷却（`skip==='cooldown'` 或 `cooldownUntil`）但探活已 OK → `health.clearCooldown`；
+  2. `clearExhausted(provider)` —— `probe.<name>` skip 且 detail 含「耗尽」或 route detail 出现 `name(exhausted)` →
+     绕过标记真探活（`probeProvider(name, {ignoreSkip:true})`）通了才 `ginkaMark.clear()`，真耗尽保留标记；
+  3. `runCheckin()` —— `accounts.checkin` 非 OK → 重跑 `checkin.py` + `ui.clearCache()`；
+  4. `refreshTokens()` —— `accounts.minimax` WARN 且 detail 含「过期」→ `refreshMinimaxTokens({marginMs: 1h})`；
+  5. `restartDownstream(origin)` —— `downstreamhttp://127.0.0.1:*` FAIL → 按 `DOWNSTREAM_RESTART` 映射
+     （3088→`workbuddy-api-proxy/src/index.js`，8791→`doubao-proxy/server.mjs`）`cmd /c cd /d … && node … >> selfcheck-restart.log 2>&1`
+     detached 拉起后轮询 `/health` 最多 12s。
+  每个钩子独立 try/catch：抛错记一条失败不影响其它修复；修不了的（缺凭据 / 上游持续 429 / workbuddy 需人工重登）留给报告。
+- **调度（pool.mjs）**：30s 轮询 `selfcheck.due('08:30')`（北京时间；判定依据是 `state/` 下当天结果文件是否存在，
+  所以进程 08:30 没开机、晚些起来也会补跑一次）。到点先清 ginka 当日标记 + 跑 `checkin.py`，再跑全量自检（含自修）。
+- **端点 / UI**：`GET /admin/selfcheck`（`{latest, due}`）、`POST /admin/selfcheck`（立即跑一次，`{"probe":false}` 可跳过探活，
+  `{"repair":false}` 只检不修）；`/ui`「自检」标签页显示最近一次报告、本次自修清单（已修复/未修复）与「立即自检」按钮。
+- **429 标记修复**：只有 `isExhaustedError(detail)` 为真的 429（额度用尽文案）才给 GINKA 打当日耗尽标记；
+  并发限流（`allows N concurrent request(s)`）不再误标整天跳过。
+- 测试：`tests/pool-selfcheck.test.mjs`（16 项，含 6 项自修用例），`tests/pool-core.test.mjs` 增 `isExhaustedError` / `health.clearCooldown` 用例；`node --test tests/*.test.mjs` 共 115 项全绿。
+
+## 13. 豆包 ACP 会话复用：跨轮次省掉 13s 冷启动（2026-12-30）
+
+- 背景：2026-12-30 按用户「不要 chat，我做的都是长任务」恢复 ACP（Task）为带 tools 的默认通道（无 tools 仍走直连 Chat）。
+  ACP 每次**新会话**（`doubao acp serve` 冷启动 + 连接器/沙箱/技能加载）实测 ~9-13s（~55k 字符 prompt），
+  而同一条存活会话里再发一轮 `session/prompt` 只要 ~1.5-2s 首活动、~3.5-4s 完成。
+- `doubao-proxy/acp-runner.js`：
+  - 最终回答（`final`）后**不再立刻关会话**：标 `reusable` 空闲保活（10 分钟闲置回收，上限 `MAX_IDLE_SESSIONS=6`，LRU 淘汰）。
+  - 下一轮同对话请求命中空闲会话时**只发增量**（`renderDeltaPrompt`：跳过 assistant 回声，只渲染新 user/tool_result 文本），
+    经 `session/prompt` 直接续聊；失败（超长/会话失效）关掉它并用完整（截断后的）历史开新会话重发一次（保底 = 原行为）。
+  - 命中判定 `idleDeltaFor`（纯函数）：账号 / tools 指纹 / system 指纹 / model / effort 全一致，
+    且新请求 messages 是会话已消费消息（`seen` = 每条消息发送文本的 sha1 序列，不含 cache_control 等易变字段）的严格前缀延伸、结尾是 user 消息。
+  - 工具回合的续接（MCP `tool_result` 回填）路径不变，续接后同样更新 `seen`，回合以 final 收尾后进入空闲可复用态。
+  - `doubao-proxy/server.mjs`：ACP task 增加 `system`（算 system 指纹用）。
+- 实测（8791 `/v1/messages` 带 tools 同一对话连续三轮）：11.4s → 4.5s → 3.9s；
+  runner 层工具回合：新会话 14.3s → tool_result 续接 3.1s → 下一轮 user 消息（增量复用）4.1s。
+- 测试：`tests/doubao-acp-reuse.test.mjs`（6 项纯函数：hashMessages / toolsFingerprint / sysFingerprint / renderDeltaPrompt / idleDeltaFor）。
+- 已知：会话复用仅命中同对话后续轮次；首轮仍是冷启动 ~10-14s（方差大）。新会话结束 10 分钟内会在 `doubao.err.log` 看到 `[acp] 复用空闲会话，只发增量 N 字符`。
+
+## 14. 积分归零账号直接打标签跳过（2026-12-30）
+
+- `lib/accounts.mjs`：`orderCandidates` 新增 `skipZero`（默认 true）——余额已知且 `<= 0` 的号直接过滤，粘性也救不回来；
+  导出 `isZeroCredit(balances, key)`。余额接口字段缺失时 `fetchBalance` 返回 `null`（按未知排最后），不再兜底成 0 误判归零。
+- `candidates()` 返回值改为 `{ list, skipped: { zeroCredit: [], cooled: [] } }`（原先只返回数组）；`pool.mjs` 两处调用点同步改。
+- 选号阶段因积分归零无号可用：`tried` / 错误日志打 `minimax: zero_credit(mm-a,mm-b)` 标签并直接落到链上下一个 provider，不再白跑一次 402；
+  探活（`probeProvider`）detail 写「账号积分归零，已跳过（zero_credit: …）」；`/admin/metrics` 的 `accounts[].zeroCredit` 布尔标签同步暴露。
+- 余额缓存 TTL（默认 60s，测试 30ms）过期后会重新查余额，签到/重置后积分恢复即自动重新参与选号。
+- 测试：`tests/pool-multi-account.test.mjs` 更新为 11 项（新增纯函数归零过滤 + e2e zero_credit 标签用例）。

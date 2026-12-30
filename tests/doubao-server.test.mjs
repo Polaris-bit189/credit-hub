@@ -1,0 +1,93 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SERVER = path.join(__dirname, '..', 'doubao-proxy', 'server.mjs');
+const PORT = 18891;
+
+let proc, tmpDir;
+
+function waitHealth(url, timeoutMs = 15000) {
+  const start = Date.now();
+  return new Promise((resolve, reject) => {
+    const tick = async () => {
+      try { const r = await fetch(url); if (r.ok) return resolve(); } catch {}
+      if (Date.now() - start > timeoutMs) return reject(new Error('health timeout'));
+      setTimeout(tick, 200);
+    };
+    tick();
+  });
+}
+
+before(async () => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'doubao-proxy-test-'));
+  const cfgPath = path.join(tmpDir, 'doubao-config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ listen: `127.0.0.1:${PORT}`, apiKey: 'doubao-local-key', slots: 3 }), 'utf8');
+  proc = spawn(process.execPath, [SERVER], {
+    // 数据目录指向临时目录：不读真实登录态、不碰生产 cli-profiles（测试必须自洽、不依赖网络）
+    env: { ...process.env, DOUBAO_PROXY_CONFIG: cfgPath, DOUBAO_PROXY_DATA: tmpDir },
+    stdio: 'ignore', windowsHide: true,
+  });
+  await waitHealth(`http://127.0.0.1:${PORT}/health`);
+});
+
+after(() => {
+  try { proc?.kill(); } catch {}
+  try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+});
+
+test('GET /health', async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/health`);
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { ok: true, slots: 3 });
+});
+
+test('POST /v1/messages/count_tokens 估算 > 1', async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/messages/count_tokens`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'x', messages: [{ role: 'user', content: '你好世界' }] }),
+  });
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.ok(j.input_tokens > 1);
+});
+
+test('POST /v1/messages 无 tools 走直连 Chat 通道（不返回 400）', async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/messages`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'x', messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  // 直连 Chat 通道已恢复：无 tools 的请求不再被 400 拒绝（上游未登录/失败时返回 502）
+  assert.notEqual(r.status, 400);
+  assert.ok([200, 502].includes(r.status));
+});
+
+test('POST /v1/messages 错误 key → 401', async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/messages`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'wrong' },
+    body: JSON.stringify({ model: 'x', messages: [] }),
+  });
+  assert.equal(r.status, 401);
+});
+
+test('GET /admin/accounts 返回数组；不带 key → 401', async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/admin/accounts`, { headers: { 'x-api-key': 'doubao-local-key' } });
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.ok(Array.isArray(j.accounts));
+  const r401 = await fetch(`http://127.0.0.1:${PORT}/admin/accounts`);
+  assert.equal(r401.status, 401);
+});
+
+test('GET /login/cli/status?slot=2', async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/login/cli/status?slot=2`);
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.equal(j.ok, true);
+  assert.equal(j.slot, 2);
+});
