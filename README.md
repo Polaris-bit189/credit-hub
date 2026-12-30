@@ -75,6 +75,14 @@ ANTHROPIC_API_KEY=<config.json 里的 poolApiKey>
 - **用量**：请求收尾写 `<DOUBAO_PROXY_DATA>/usage/doubao-usage-YYYY-MM-DD.jsonl`（北京时间，保留 30 天），`GET /admin/usage?days=7`（`x-api-key`）查看按天/渠道/模型/账号汇总。
 - **模型目录**：`GET /admin/models?refresh=1`（`x-api-key`）返回跨账号合并目录（`slots` / `default_for_slots` / `efforts` / `agentModes`）；`GET /v1/models` 改为聚合已缓存目录。
 
+### 豆包通道三协议（M2）
+
+- **三协议共用通道**：`/v1/messages`（Anthropic）、`POST /v1/chat/completions`（OpenAI Chat Completions）、`POST /v1/responses`（OpenAI Responses）都经内部规范请求（`doubao-proxy/core/request.mjs`）→ 同一 Chat/ACP 通道、会话复用、262144 字符预算、限额与用量账本；协议层只做编解码（`core/openai-chat.mjs`、`core/responses.mjs`），不复制上游逻辑。
+- **OpenAI Chat Completions**：支持 `messages`（system/developer/user/assistant/tool）、`tools`/`tool_choice`、`reasoning_effort`、`stream`（`chat.completion.chunk` 序列 + `stream_options.include_usage` + `data: [DONE]`）、`reasoning_content`、`tool_calls`、`usage`；未知/不支持字段返回 400（`error.code=unsupported_parameter`）与 OpenAI 错误形状 `{error:{message,type,param,code}}`。
+- **OpenAI Responses**：`POST /v1/responses` 支持 `input`（字符串/消息项/`function_call`/`function_call_output`/`reasoning`/`compaction`）、`instructions`、`tools`、`reasoning.effort`、`stream`（`response.created → output_item.* → response.completed`）、`store`（默认 true，内存缓存 TTL 1h / 最多 128 条 / 64MiB；`store:false` 不写缓存）、`include:["reasoning.encrypted_content"]`。
+- **Responses 跟进**：`GET/DELETE /v1/responses/{id}`、`GET /v1/responses/{id}/input_items`、`previous_response_id`、`POST /v1/responses/compact`（生成摘要并返回加密 `compaction` 项）；思考/压缩回放密钥为 `<DOUBAO_PROXY_DATA>/response-replay.key`（32 字节、0600，AES-256-GCM；令牌绑定 API Key 哈希/模型/类型，24h 过期；删除后旧令牌失效且需重新生成）。
+- **鉴权与模型**：所有 `/v1/chat/completions`、`/v1/responses*`、`GET /v1/models/{id}` 走 `x-api-key` 或 `Authorization: Bearer`；`GET /v1/models` 兼容原形状不变，新增按 id 取单个模型（未知名 404 `model_not_found`）。
+
 ## 管理页与账号添加
 
 管理页静态资源在 `web/`：`index.html` + `styles.css` + `app.js`，由 `pool.mjs` 托管在 `/ui`（`/ui/styles.css`、`/ui/app.js`）。

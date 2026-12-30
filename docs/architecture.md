@@ -461,3 +461,13 @@ pool.mjs 同理支持 `CREDIT_HUB_DATA`（默认源码目录）隔离 `logs/` �
 - `doubao-proxy/limits.mjs`：每槽并发（满员排队、`queueTimeoutMs` 超时跳过）+ 大请求滑窗（`largeRequestBytes` 阈值、`largeRequestBudget`/`largeRequestWindowMs`）；`runChatChannel` 按槽、`handleAcpMessages` 按账号 `acquire/release`，跳过的槽记录原因。
 - `doubao-proxy/catalog.mjs`：多槽模型目录按 id 合并（`slots` / `default_for_slots` / `efforts` / `agentModes` / `available`）；`GET /admin/models?refresh=1`、`GET /admin/usage` 为新端点（均需 `x-api-key`）。
 - 测试：`tests/doubao-vault.test.mjs`、`doubao-usage.test.mjs`、`doubao-validate.test.mjs`、`doubao-limits.test.mjs`、`doubao-catalog.test.mjs`，以及 `doubao-server.test.mjs` 追加 4 条端点/校验用例；全量 `node --test "tests/*.test.mjs"` 全绿。
+
+## 23. 豆包通道 M2：三协议 codec 与 Responses 能力（2026-12-30）
+
+- `doubao-proxy/core/request.mjs`：原 `messages-format.mjs` 提示词渲染整体迁入（`messages-format.mjs` 变薄 re-export，旧导出不变）；新增内部规范请求（`createCanonicalRequest`/`decodeAnthropicRequest`）、`RequestValidationError` 与 Anthropic sink（`createAnthropicSink`）。
+- `doubao-proxy/core/openai-chat.mjs`：OpenAI Chat Completions 校验/解码（严格顶层白名单 + 忽略参数表）、`openaiErrorBody`、`createOpenAIChatSink`（`chat.completion.chunk` / `[DONE]` / `include_usage` / `reasoning_content` / `tool_calls`）。
+- `doubao-proxy/core/responses.mjs`：Responses 校验/解码（input 项、工具、reasoning.effort、include、previous_response_id、compaction/reasoning 回放）、响应对象与 `createResponsesSink` 状态机（`response.created → output_item.* → response.completed`）；`store:false` 不缓存。
+- `doubao-proxy/responses-store.mjs`：内存 LRU 缓存（1h / 128 条 / 64MiB）；`encode`/`decode`/`sealReasoning` 使用 `<DATA_DIR>/response-replay.key`（32B、0600，AES-256-GCM，绑定 owner/model/kind，24h）。
+- `doubao-proxy/core/capture.mjs`：`createMemoryResponse` + `createCaptureSink`，供 `/v1/responses/compact` 在进程内调用共享通道生成摘要。
+- `server.mjs`：`handleMessages`/`handleChatCompletions`/`handleResponses` 统一走 `dispatchMessages(req,res,canonical,metrics,sink)`；`runChatChannel`/`handleAcpMessages` 只向 sink 写事件；新增 `/v1/chat/completions`、`/v1/responses`、`/v1/responses/{id}`（GET/DELETE）、`/v1/responses/{id}/input_items`、`/v1/responses/compact`、`GET /v1/models/{id}`；`requireOpenAIAuth`/`sendValidationError`/`protocolErrorBody` 统一错误映射。
+- 测试：`tests/core-request.test.mjs`、`doubao-openai-chat.test.mjs`、`doubao-responses-store.test.mjs`、`doubao-responses.test.mjs`、`doubao-responses-replay.test.mjs`、`doubao-protocols-validate.test.mjs` 及 `tests/doubao-server.test.mjs` 追加用例；M1 全部既有测试断言不变通过。
