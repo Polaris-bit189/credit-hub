@@ -10,5 +10,10 @@
     "largeRequestBytes": 131072,
     "largeRequestBudget": 6,
     "largeRequestWindowMs": 120000
+  },
+  "quotaTimeoutMs": 20000,
+  "checkinTimeoutMs": 200000,
+  "benefits": {
+    "enabled": false
   }
 }
