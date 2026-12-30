@@ -186,6 +186,31 @@ test('remove: minimax / loomy 从账号文件删除；找不到报错', async ()
   assert.equal((await add.remove({ provider: 'unknown', key: 'x' })).ok, false);
 });
 
+test('remove: paid 槽从 providers 删除并从所有 route.chain 剔除；ginka 清 key', async () => {
+  const { add, state } = makeAdd();
+  assert.equal(state.cfg.providers.apikey_1.placeholder, true);
+  const r = await add.remove({ provider: 'paid', key: 'apikey_1' });
+  assert.equal(r.ok, true);
+  assert.equal(state.cfg.providers.apikey_1, undefined);
+  assert.deepEqual(state.cfg.routes['pool-main'].chain, [{ provider: 'ginka_free' }]);
+  assert.equal((await add.remove({ provider: 'paid', key: 'apikey_1' })).ok, false); // 已删
+  assert.equal((await add.remove({ provider: 'paid', key: 'loomy' })).ok, false);   // 非兜底槽不能删
+
+  const g = await add.remove({ provider: 'ginka', key: 'ginka_free' });
+  assert.equal(g.ok, true);
+  assert.equal(state.cfg.providers.ginka_free.apiKey, '');
+  assert.equal((await add.remove({ provider: 'ginka', key: 'ginka_free' })).ok, true); // 幂等
+});
+
+test('ginkaClear: 置空 apiKey，保留 provider 与路由', async () => {
+  const { add, state } = makeAdd();
+  const r = await add.ginkaClear();
+  assert.equal(r.ok, true);
+  assert.equal(r.cleared, true);
+  assert.equal(state.cfg.providers.ginka_free.apiKey, '');
+  assert.ok(state.cfg.routes['pool-main'].chain.some((e) => e.provider === 'ginka_free'));
+});
+
 test('豆包：代理 doubao-proxy 的 /login/*，状态映射正确', async () => {
   const calls = [];
   let pollBody = { loginId: 'lg1', status: 'waiting_scan', loggedIn: false, message: '等待扫码…' };

@@ -1,16 +1,12 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createPoolApp } from '../lib/app.mjs';
 import { orderCandidates } from '../lib/accounts.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const POOL = path.join(__dirname, '..', 'pool.mjs');
-const POOL_PORT = 18794;
 const KEY = 'pool-local-key';
 
 // ───────────────────────── 纯函数：orderCandidates ─────────────────────────
@@ -61,19 +57,7 @@ function startFake(handler) {
   });
 }
 
-function waitHealth(url, timeoutMs = 10000) {
-  const start = Date.now();
-  return new Promise((resolve, reject) => {
-    const tick = async () => {
-      try { const r = await fetch(url); if (r.ok) return resolve(); } catch {}
-      if (Date.now() - start > timeoutMs) return reject(new Error('health timeout'));
-      setTimeout(tick, 200);
-    };
-    tick();
-  });
-}
-
-let poolProc, tmpDir;
+let app, baseUrl, tmpDir;
 let mmFake, loomyFake, otherFake;
 const mmSeen = [];      // 收到的 Bearer token / x-api-key
 const loomySeen = [];
@@ -83,13 +67,13 @@ let mmZeroBoth = false; // true 时两个号积分都为 0（验证 zero_credit 
 let loomyMode = 'ok';
 let loomyZeroA = true;  // true 时 sess-a 积分 0（被 zero_credit 跳过）
 
-const post = (route, content, headers = {}) => fetch(`http://127.0.0.1:${POOL_PORT}/v1/messages`, {
+const post = (route, content, headers = {}) => fetch(`${baseUrl}/v1/messages`, {
   method: 'POST',
   headers: { 'content-type': 'application/json', 'x-api-key': KEY, ...headers },
   body: JSON.stringify({ model: route, max_tokens: 16, messages: [{ role: 'user', content }] }),
 });
-const adminGet = (p) => fetch(`http://127.0.0.1:${POOL_PORT}${p}`, { headers: { 'x-api-key': KEY } });
-const resetCooldown = () => fetch(`http://127.0.0.1:${POOL_PORT}/admin/reset-cooldown`, { method: 'POST', headers: { 'x-api-key': KEY } });
+const adminGet = (p) => fetch(`${baseUrl}${p}`, { headers: { 'x-api-key': KEY } });
+const resetCooldown = () => fetch(`${baseUrl}/admin/reset-cooldown`, { method: 'POST', headers: { 'x-api-key': KEY } });
 
 before(async () => {
   mmFake = await startFake((req, res) => {
@@ -158,7 +142,7 @@ before(async () => {
   ], null, 2));
 
   const cfg = {
-    listen: `127.0.0.1:${POOL_PORT}`,
+    listen: '127.0.0.1:0',
     poolApiKey: KEY,
     defaultRoute: 'mm-route',
     providers: {
@@ -172,13 +156,15 @@ before(async () => {
       'loomy-route': { chain: [{ provider: 'loomy', model: 'm' }] },
     },
   };
-  fs.writeFileSync(path.join(tmpDir, 'config.json'), JSON.stringify(cfg), 'utf8');
-  poolProc = spawn(process.execPath, [POOL], { env: { ...process.env, CREDIT_HUB_CONFIG: path.join(tmpDir, 'config.json'), CREDIT_HUB_DATA: tmpDir }, stdio: 'ignore', windowsHide: true });
-  await waitHealth(`http://127.0.0.1:${POOL_PORT}/health`);
+  const cfgPath = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
+  app = createPoolApp({ configPath: cfgPath, dataDir: tmpDir });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  baseUrl = `http://127.0.0.1:${app.server.address().port}`;
 });
 
-after(() => {
-  try { poolProc?.kill(); } catch {}
+after(async () => {
+  try { await new Promise((resolve) => app?.server.close(resolve)); } catch {}
   try { mmFake?.server.close(); } catch {}
   try { loomyFake?.server.close(); } catch {}
   try { otherFake?.server.close(); } catch {}

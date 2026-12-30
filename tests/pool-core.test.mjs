@@ -7,7 +7,7 @@ import http from 'node:http';
 
 import { createConfigStore, validateConfig } from '../lib/config.mjs';
 import { createHealth, COOLDOWN_SECONDS } from '../lib/health.mjs';
-import { inWindow, skipReason, planAttempts, classifyUpstreamError, isExhaustible, isExhaustedError, parseRetryAfter } from '../lib/failover.mjs';
+import { inWindow, skipReason, planAttempts, classifyUpstreamError, isExhaustible, isExhaustedError, retries401OnRefresh, parseRetryAfter } from '../lib/failover.mjs';
 import { createDailyMark, beijingDay } from '../lib/daily-mark.mjs';
 import { sendUpstream, pipeUpstreamResponse } from '../lib/upstream.mjs';
 import { authorized, requestKey, maskKey } from '../lib/http-util.mjs';
@@ -50,6 +50,41 @@ test('createConfigStore: 读盘带缓存，文件变化后自动重读；save �
     assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).routes.r.chain.length, 2);
     assert.equal(store.load().routes.r.chain.length, 2);
     assert.throws(() => store.save({ routes: { r: { chain: 'x' } } }), /chain/); // 非法配置不落盘
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createConfigStore: update(fn) 读-改-校验-写 + onChange 订阅（不再漏缓存失效）', () => {
+  const { dir, file } = tmpFile('config.json', JSON.stringify({ routes: { r: { chain: [{ provider: 'x' }] } } }));
+  try {
+    const store = createConfigStore(file);
+    let notified = 0;
+    store.onChange(() => { notified++; });
+
+    store.update((draft) => {
+      draft.routes.r.chain.push({ provider: 'y' });
+    });
+    assert.equal(notified, 1, 'update 后应通知一次');
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).routes.r.chain.length, 2);
+
+    // 直接 save 也要通知
+    store.save(store.load());
+    assert.equal(notified, 2);
+
+    // fn 抛错 → 不写盘、不通知
+    let threw = false;
+    try {
+      store.update(() => { throw new Error('abort'); });
+    } catch { threw = true; }
+    assert.equal(threw, true);
+    assert.equal(notified, 2, 'update 抛错不通知');
+
+    // 取消订阅后不再通知
+    const off = store.onChange(() => { notified++; });
+    off();
+    store.save(store.load());
+    assert.equal(notified, 3, '仅保留第一个订阅者，取消的不再触发');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -98,6 +133,16 @@ test('skipReason: no_provider / no_apiKey / outside_window / exhausted / cooldow
   assert.equal(isExhaustible('p', {}), false);
   assert.equal(isExhaustible('p', { exhaustOn429: true }), true);
   assert.equal(isExhaustible('ginka_free', {}), true);
+});
+
+test('retries401OnRefresh: 默认 minimax 账号池才 401 刷新重试；refreshOn401 显式覆盖', () => {
+  assert.equal(retries401OnRefresh('minimax', {}), true);
+  assert.equal(retries401OnRefresh('p', { accountsKind: 'minimax' }), true);
+  assert.equal(retries401OnRefresh('loomy', { accountsKind: 'loomy' }), false);
+  assert.equal(retries401OnRefresh('p', {}), false);
+  // 显式标志优先于名字
+  assert.equal(retries401OnRefresh('loomy', { accountsKind: 'loomy', refreshOn401: true }), true);
+  assert.equal(retries401OnRefresh('minimax', { refreshOn401: false }), false);
 });
 
 test('planAttempts: 可用条目优先；全部冷却时回退到冷却条目；硬跳过只进 hardSkipped', () => {

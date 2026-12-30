@@ -1,14 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { anthropicToOpenAI, openAIToAnthropic } from '../lib/openai-adapter.mjs';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+import { createPoolApp } from '../lib/app.mjs';
 
 test('anthropicToOpenAI: system + messages + tools(含 tool_use/tool_result)', () => {
   const o = anthropicToOpenAI({
@@ -48,21 +45,10 @@ test('openAIToAnthropic: text + reasoning + tool_calls；finish_reason 映射', 
 });
 
 // ---------------- E2E: pool + 假 OpenAI 上游 ----------------
-const POOL = path.join(__dirname, '..', 'pool.mjs');
-const POOL_PORT = 18795;
 const KEY = 'pool-local-key';
+let app, baseUrl, tmpDir, fake, seen = [];
 
-function waitHealth(url, timeoutMs = 10000) {
-  const start = Date.now();
-  return new Promise((resolve, reject) => {
-    const tick = async () => { try { const r = await fetch(url); if (r.ok) return resolve(); } catch {} if (Date.now() - start > timeoutMs) return reject(new Error('health timeout')); setTimeout(tick, 200); };
-    tick();
-  });
-}
-
-let poolProc, tmpDir, fake, seen = [];
-
-const post = (body) => fetch(`http://127.0.0.1:${POOL_PORT}/v1/messages`, {
+const post = (body) => fetch(`${baseUrl}/v1/messages`, {
   method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': KEY }, body: JSON.stringify(body),
 });
 
@@ -91,13 +77,15 @@ test('e2e: pool 的 openai 类型 provider（非流式 + 流式）', async () =>
   const fakePort = fake.address().port;
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'credit-hub-oai-'));
   const cfg = {
-    listen: `127.0.0.1:${POOL_PORT}`, poolApiKey: KEY, defaultRoute: 'ark-route',
+    listen: '127.0.0.1:0', poolApiKey: KEY, defaultRoute: 'ark-route',
     providers: { fake_ark: { type: 'openai', baseUrl: `http://127.0.0.1:${fakePort}/api/v3`, apiKey: 'ark-test-key', model: 'doubao-seed-x' } },
     routes: { 'ark-route': { description: 't', chain: [{ provider: 'fake_ark', model: 'doubao-seed-x' }] } },
   };
-  fs.writeFileSync(path.join(tmpDir, 'config.json'), JSON.stringify(cfg), 'utf8');
-  poolProc = spawn(process.execPath, [POOL], { env: { ...process.env, CREDIT_HUB_CONFIG: path.join(tmpDir, 'config.json'), CREDIT_HUB_DATA: tmpDir }, stdio: 'ignore', windowsHide: true });
-  await waitHealth(`http://127.0.0.1:${POOL_PORT}/health`);
+  const cfgPath = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
+  app = createPoolApp({ configPath: cfgPath, dataDir: tmpDir });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  baseUrl = `http://127.0.0.1:${app.server.address().port}`;
 
   try {
     // 非流式
@@ -122,7 +110,7 @@ test('e2e: pool 的 openai 类型 provider（非流式 + 流式）', async () =>
     assert.match(txt, /event: message_stop/);
     assert.match(txt, /"output_tokens":2/);
   } finally {
-    try { poolProc?.kill(); } catch {}
+    try { await new Promise((resolve) => app?.server.close(resolve)); } catch {}
     try { fake?.close(); } catch {}
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }

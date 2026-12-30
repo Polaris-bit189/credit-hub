@@ -1,15 +1,13 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createPoolApp } from '../lib/app.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const POOL = path.join(__dirname, '..', 'pool.mjs');
-const POOL_PORT = 18799;
+// 进程内集成测：直接用 createPoolApp 建一份独立运行态（不再 spawn 子进程）。
+// 每个用例都是真实 HTTP 往返（app.server 监听随机端口），但运行态全在进程内，可注入/观察。
 
 function startFakeUpstream(handler) {
   return new Promise((resolve) => {
@@ -22,19 +20,7 @@ function startFakeUpstream(handler) {
   });
 }
 
-function waitHealth(url, timeoutMs = 10000) {
-  const start = Date.now();
-  return new Promise((resolve, reject) => {
-    const tick = async () => {
-      try { const r = await fetch(url); if (r.ok) return resolve(); } catch {}
-      if (Date.now() - start > timeoutMs) return reject(new Error('health timeout'));
-      setTimeout(tick, 200);
-    };
-    tick();
-  });
-}
-
-let poolProc, tmpDir, fakeA, fakeB, fakeC, fakeD, fakeE, fakeF;
+let app, baseUrl, tmpDir, cfgPath, fakeA, fakeB, fakeC, fakeD, fakeE, fakeF;
 
 before(async () => {
   fakeA = await startFakeUpstream((req, res) => { res.writeHead(429, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: 'rate limited' } })); });
@@ -42,7 +28,6 @@ before(async () => {
   fakeC = await startFakeUpstream((req, res) => { res.writeHead(400, { 'content-type': 'application/json' }); res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'prompt is too long: test' } })); });
   fakeD = await startFakeUpstream((req, res) => { res.writeHead(500, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: 'boom' } })); });
   fakeE = await startFakeUpstream((req, res) => { res.writeHead(500, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: 'boom' } })); });
-
   fakeF = await startFakeUpstream((req, res) => {
     if (req.method === 'GET' && req.url && req.url.endsWith('/v1/models')) {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -54,8 +39,9 @@ before(async () => {
   });
 
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'credit-hub-test-'));
+  cfgPath = path.join(tmpDir, 'config.json');
   const cfg = {
-    listen: `127.0.0.1:${POOL_PORT}`,
+    listen: '127.0.0.1:0',
     poolApiKey: 'pool-local-key',
     defaultRoute: 'test-route',
     providers: {
@@ -74,25 +60,26 @@ before(async () => {
       'down-route': { description: 't', chain: [{ provider: 'fake_d', model: 'm' }, { provider: 'fake_e', model: 'm' }] },
     },
   };
-  const cfgPath = path.join(tmpDir, 'config.json');
   fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
-  poolProc = spawn(process.execPath, [POOL], { env: { ...process.env, CREDIT_HUB_CONFIG: cfgPath, CREDIT_HUB_DATA: tmpDir }, stdio: 'ignore', windowsHide: true });
-  await waitHealth(`http://127.0.0.1:${POOL_PORT}/health`);
+
+  app = createPoolApp({ configPath: cfgPath, dataDir: tmpDir });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  baseUrl = `http://127.0.0.1:${app.server.address().port}`;
 });
 
-after(() => {
-  try { poolProc?.kill(); } catch {}
+after(async () => {
+  await new Promise((resolve) => app.server.close(resolve));
   for (const f of [fakeA, fakeB, fakeC, fakeD, fakeE, fakeF]) { try { f?.server.close(); } catch {} }
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
 });
 
-const post = (route) => fetch(`http://127.0.0.1:${POOL_PORT}/v1/messages`, {
+const post = (route) => fetch(`${baseUrl}/v1/messages`, {
   method: 'POST',
   headers: { 'content-type': 'application/json', 'x-api-key': 'pool-local-key' },
   body: JSON.stringify({ model: route, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }),
 });
-const adminGet = (p) => fetch(`http://127.0.0.1:${POOL_PORT}${p}`, { headers: { 'x-api-key': 'pool-local-key' } });
-const adminPost = (p, body) => fetch(`http://127.0.0.1:${POOL_PORT}${p}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'pool-local-key' }, body: JSON.stringify(body) });
+const adminGet = (p) => fetch(`${baseUrl}${p}`, { headers: { 'x-api-key': 'pool-local-key' } });
+const adminPost = (p, body) => fetch(`${baseUrl}${p}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'pool-local-key' }, body: JSON.stringify(body) });
 
 test('故障转移：A 429 → 冷却 → 走 B', async () => {
   const r1 = await post('test-route');
@@ -108,22 +95,22 @@ test('故障转移：A 429 → 冷却 → 走 B', async () => {
 
 test('管理面鉴权：/admin/* 与 /ui-data 不带 key 一律 401', async () => {
   for (const p of ['/admin/status', '/admin/metrics', '/admin/config', '/ui-data']) {
-    const r = await fetch(`http://127.0.0.1:${POOL_PORT}${p}`);
+    const r = await fetch(`${baseUrl}${p}`);
     assert.equal(r.status, 401, `${p} 应要求 api key`);
   }
-  const r2 = await fetch(`http://127.0.0.1:${POOL_PORT}/admin/model`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"provider":"fake_a","model":"x"}' });
+  const r2 = await fetch(`${baseUrl}/admin/model`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"provider":"fake_a","model":"x"}' });
   assert.equal(r2.status, 401);
   assert.equal((await adminGet('/admin/status')).status, 200);
   // /ui 页面不再把 poolApiKey 嵌入 HTML/JS（未鉴权的 GET /ui 不能泄露密钥），前端从 ?key= 读入并存 localStorage
-  const html = await (await fetch(`http://127.0.0.1:${POOL_PORT}/ui`)).text();
+  const html = await (await fetch(`${baseUrl}/ui`)).text();
   assert.equal(html.includes('pool-local-key'), false);
   assert.match(html, /\/ui\/app\.js/);
-  const jsResp = await fetch(`http://127.0.0.1:${POOL_PORT}/ui/app.js`);
+  const jsResp = await fetch(`${baseUrl}/ui/app.js`);
   assert.equal(jsResp.status, 200);
   const js = await jsResp.text();
   assert.equal(js.includes('pool-local-key'), false);
   assert.match(js, /URLSearchParams\(location\.search\)\.get\('key'\)/);
-  const css = await fetch(`http://127.0.0.1:${POOL_PORT}/ui/styles.css`);
+  const css = await fetch(`${baseUrl}/ui/styles.css`);
   assert.equal(css.status, 200);
 });
 
@@ -148,9 +135,9 @@ test('上下文超长：链上第一个装不下时继续试下一个 provider�
 });
 
 test('上下文超长：整条链都 too_long → 400 且含 prompt is too long', async () => {
-  const cfg = { ...JSON.parse(fs.readFileSync(path.join(tmpDir, 'config.json'), 'utf8')) };
+  const cfg = { ...JSON.parse(fs.readFileSync(cfgPath, 'utf8')) };
   cfg.routes['toolong-all-route'] = { description: 't', chain: [{ provider: 'fake_c', model: 'm' }, { provider: 'fake_c', model: 'm' }] };
-  fs.writeFileSync(path.join(tmpDir, 'config.json'), JSON.stringify(cfg), 'utf8');
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
   // pool 每次请求都会重读配置（mtime 缓存），新增 route 后立即生效
   const r = await post('toolong-all-route');
   assert.equal(r.status, 400);
@@ -159,12 +146,12 @@ test('上下文超长：整条链都 too_long → 400 且含 prompt is too long'
 });
 
 test('上下文容量预过滤：估算超过所有 provider 的 maxContextTokens → 400（不打上游）', async () => {
-  const cfg = JSON.parse(fs.readFileSync(path.join(tmpDir, 'config.json'), 'utf8'));
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
   cfg.routes['toolong-all-route'] = undefined;
   cfg.providers.fake_b.maxContextTokens = 10;
   cfg.routes['toobig-route'] = { description: 't', chain: [{ provider: 'fake_b', model: 'm' }] };
-  fs.writeFileSync(path.join(tmpDir, 'config.json'), JSON.stringify(cfg), 'utf8');
-  const r = await fetch(`http://127.0.0.1:${POOL_PORT}/v1/messages`, {
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
+  const r = await fetch(`${baseUrl}/v1/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-api-key': 'pool-local-key' },
     body: JSON.stringify({ model: 'toobig-route', max_tokens: 16, messages: [{ role: 'user', content: 'x'.repeat(4000) }] }),
@@ -175,7 +162,7 @@ test('上下文容量预过滤：估算超过所有 provider 的 maxContextToken
   // 清理：不要影响后续用例
   delete cfg.providers.fake_b.maxContextTokens;
   delete cfg.routes['toobig-route'];
-  fs.writeFileSync(path.join(tmpDir, 'config.json'), JSON.stringify(cfg), 'utf8');
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
 });
 
 test('全挂：502', async () => {
@@ -186,12 +173,12 @@ test('全挂：502', async () => {
 });
 
 test('兜底槽豁免：链尾配了 truncateOnOverflow 且估算超限 → 仍发链尾而不是 400', async () => {
-  const cfg = JSON.parse(fs.readFileSync(path.join(tmpDir, 'config.json'), 'utf8'));
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
   cfg.providers.fake_a.maxContextTokens = 10;
   cfg.providers.fake_b.truncateOnOverflow = true;
   cfg.routes['tail-fallback-route'] = { description: 't', chain: [{ provider: 'fake_a', model: 'm' }, { provider: 'fake_b', model: 'm' }] };
-  fs.writeFileSync(path.join(tmpDir, 'config.json'), JSON.stringify(cfg), 'utf8');
-  const r = await fetch(`http://127.0.0.1:${POOL_PORT}/v1/messages`, {
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
+  const r = await fetch(`${baseUrl}/v1/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-api-key': 'pool-local-key' },
     body: JSON.stringify({ model: 'tail-fallback-route', max_tokens: 16, messages: [{ role: 'user', content: 'x'.repeat(4000) }] }),
@@ -203,12 +190,10 @@ test('兜底槽豁免：链尾配了 truncateOnOverflow 且估算超限 → 仍�
   delete cfg.providers.fake_a.maxContextTokens;
   delete cfg.providers.fake_b.truncateOnOverflow;
   delete cfg.routes['tail-fallback-route'];
-  fs.writeFileSync(path.join(tmpDir, 'config.json'), JSON.stringify(cfg), 'utf8');
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
 });
 
-
 test('占位兜底槽：拉模型 / 测试连通性 / 保存落盘 / 热加载后可用', async () => {
-  const cfgPath = path.join(tmpDir, 'config.json');
   const cfgBefore = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
   assert.equal(cfgBefore.providers.apikey_1.baseUrl, '');
 
@@ -263,7 +248,6 @@ test('占位兜底槽：拉模型 / 测试连通性 / 保存落盘 / 热加载�
   const rMsg = await post('apikey-route');
   assert.equal(rMsg.status, 200);
   assert.equal((await rMsg.json()).id, 'msg_f');
-  // fakeF 的模型按 entry.model 下发
   // g) 测试失败场景：假上游 400 → ok:false
   const rFail = await adminPost('/admin/apikey', {
     provider: 'apikey_2', action: 'test',
@@ -280,4 +264,34 @@ test('占位兜底槽：拉模型 / 测试连通性 / 保存落盘 / 热加载�
   cleanup.providers.apikey_1.model = '';
   delete cleanup.routes['apikey-route'];
   fs.writeFileSync(cfgPath, JSON.stringify(cleanup), 'utf8');
+});
+
+test('count_tokens: 复用 estimateRequestTokens 口径（计入 system / tools / tool_result，不再按原始 JSON 字数）', async () => {
+  const payload = {
+    model: 'test-route',
+    system: 'x'.repeat(400),
+    tools: [{ name: 'Bash', description: 'z'.repeat(400), input_schema: { type: 'object' } }],
+    messages: [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: [{ type: 'tool_use', name: 'Bash', input: { command: 'echo hi' } }] },
+      { role: 'user', content: [{ type: 'tool_result', content: 'y'.repeat(400) }] },
+    ],
+  };
+  const r = await fetch(`${baseUrl}/v1/messages/count_tokens`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-api-key': 'pool-local-key' },
+    body: JSON.stringify(payload),
+  });
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  // 与路由预判同一套：system + tools + tool_result 都要计入，明显大于只数原始 JSON 字符的旧口径
+  assert.ok(j.input_tokens > 200, JSON.stringify(j));
+  // 非法 JSON 回落按文本估算，不 500
+  const r2 = await fetch(`${baseUrl}/v1/messages/count_tokens`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-api-key': 'pool-local-key' },
+    body: 'not-json',
+  });
+  assert.equal(r2.status, 200);
+  assert.ok((await r2.json()).input_tokens >= 1);
 });

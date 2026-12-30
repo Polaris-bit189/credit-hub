@@ -1,15 +1,11 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createPoolApp } from '../lib/app.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const POOL = path.join(__dirname, '..', 'pool.mjs');
-const POOL_PORT = 18797;
 const KEY = 'pool-local-key';
 
 function startFake(handler) {
@@ -23,26 +19,7 @@ function startFake(handler) {
   });
 }
 
-function waitHealth(url, timeoutMs = 10000) {
-  const start = Date.now();
-  return new Promise((resolve, reject) => {
-    const tick = async () => {
-      try { const r = await fetch(url); if (r.ok) return resolve(); } catch {}
-      if (Date.now() - start > timeoutMs) return reject(new Error('health timeout'));
-      setTimeout(tick, 200);
-    };
-    tick();
-  });
-}
-
-let poolProc, tmpDir, fakeLim, fakeOk, limCalls = 0;
-
-const post = (route, content) => fetch(`http://127.0.0.1:${POOL_PORT}/v1/messages`, {
-  method: 'POST',
-  headers: { 'content-type': 'application/json', 'x-api-key': KEY },
-  body: JSON.stringify({ model: route, max_tokens: 16, messages: [{ role: 'user', content: content ?? 'hi' }] }),
-});
-const adminGet = (p) => fetch(`http://127.0.0.1:${POOL_PORT}${p}`, { headers: { 'x-api-key': KEY } });
+let app, baseUrl, tmpDir, fakeLim, fakeOk, limCalls = 0;
 
 before(async () => {
   fakeLim = await startFake((req, res) => {
@@ -61,7 +38,7 @@ before(async () => {
   const pad = (n) => String(n).padStart(2, '0');
   const win = [`${pad(later.getHours())}:${pad(later.getMinutes())}`, `${pad(later2.getHours())}:${pad(later2.getMinutes())}`];
   const cfg = {
-    listen: `127.0.0.1:${POOL_PORT}`,
+    listen: '127.0.0.1:0',
     poolApiKey: KEY,
     defaultRoute: 'ctx-route',
     providers: {
@@ -74,17 +51,26 @@ before(async () => {
       'ctx-mixed': { description: 't', chain: [{ provider: 'fake_lim', model: 'm', window: win }, { provider: 'fake_lim', model: 'm' }] },
     },
   };
-  fs.writeFileSync(path.join(tmpDir, 'config.json'), JSON.stringify(cfg), 'utf8');
-  poolProc = spawn(process.execPath, [POOL], { env: { ...process.env, CREDIT_HUB_CONFIG: path.join(tmpDir, 'config.json'), CREDIT_HUB_DATA: tmpDir }, stdio: 'ignore', windowsHide: true });
-  await waitHealth(`http://127.0.0.1:${POOL_PORT}/health`);
+  const cfgPath = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
+  app = createPoolApp({ configPath: cfgPath, dataDir: tmpDir });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  baseUrl = `http://127.0.0.1:${app.server.address().port}`;
 });
 
-after(() => {
-  try { poolProc?.kill(); } catch {}
+after(async () => {
+  await new Promise((resolve) => app.server.close(resolve));
   try { fakeLim?.server.close(); } catch {}
   try { fakeOk?.server.close(); } catch {}
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
 });
+
+const post = (route, content) => fetch(`${baseUrl}/v1/messages`, {
+  method: 'POST',
+  headers: { 'content-type': 'application/json', 'x-api-key': KEY },
+  body: JSON.stringify({ model: route, max_tokens: 16, messages: [{ role: 'user', content: content ?? 'hi' }] }),
+});
+const adminGet = (p) => fetch(`${baseUrl}${p}`, { headers: { 'x-api-key': KEY } });
 
 test('too_long 续试：链上第一个报上下文超长，继续试下一个 provider 拿到 200', async () => {
   const before = limCalls;
