@@ -372,3 +372,47 @@ test('POST /v1/chat/completions 与 /v1/responses 合法图片输入 → 502 而
   assert.equal(resp.status, 502);
   assert.equal((await resp.json()).error.type, 'server_error');
 });
+
+test('GET /admin/quota 无 key → 401；有 key → 200 槽位结构（隔离未登录不联网）', async () => {
+  const r401 = await fetch(`http://127.0.0.1:${PORT}/admin/quota`);
+  assert.equal(r401.status, 401);
+  const r = await fetch(`http://127.0.0.1:${PORT}/admin/quota`, { headers: { 'x-api-key': 'doubao-local-key' } });
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.equal(typeof j.generatedAt, 'string');
+  assert.equal(j.slots.length, 3);
+  for (const s of j.slots) {
+    assert.equal(s.loggedIn, false);
+    assert.equal(s.ok, false);
+    assert.equal(s.code, 'not_logged_in');
+    assert.deepEqual(s.windows, []);
+  }
+  const bad = await fetch(`http://127.0.0.1:${PORT}/admin/quota?slot=99`, { headers: { 'x-api-key': 'doubao-local-key' } });
+  assert.equal(bad.status, 400);
+});
+
+test('POST /admin/checkin 无 key → 401；隔离下执行 checkin.mjs 快速返回 no_login；坏 JSON → 400', async () => {
+  const r401 = await fetch(`http://127.0.0.1:${PORT}/admin/checkin`, { method: 'POST' });
+  assert.equal(r401.status, 401);
+  const r = await fetch(`http://127.0.0.1:${PORT}/admin/checkin`, {
+    method: 'POST', headers: { 'x-api-key': 'doubao-local-key', 'content-type': 'application/json' }, body: '{}',
+  });
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.equal(typeof j.ok, 'boolean');
+  assert.equal(typeof j.at, 'string');
+  assert.equal(j.slots.length, 3);
+  for (const s of j.slots) assert.equal(s.state, 'no_login');
+  const bad = await fetch(`http://127.0.0.1:${PORT}/admin/checkin`, {
+    method: 'POST', headers: { 'x-api-key': 'doubao-local-key', 'content-type': 'application/json' }, body: '{bad',
+  });
+  assert.equal(bad.status, 400);
+  assert.equal((await bad.json()).code, 'invalid_json');
+});
+
+test('GET /admin/benefits 默认未启用 → 404；无 key → 401', async () => {
+  const r401 = await fetch(`http://127.0.0.1:${PORT}/admin/benefits`);
+  assert.equal(r401.status, 401);
+  const r = await fetch(`http://127.0.0.1:${PORT}/admin/benefits`, { headers: { 'x-api-key': 'doubao-local-key' } });
+  assert.equal(r.status, 404);
+});

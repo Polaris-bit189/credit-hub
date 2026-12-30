@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { createDirectAuth, DIRECT_BASE_URL } from './direct-auth.js';
 import { createDirectClient, parseActionBarModels, DIRECT_BOT_ID, buildQueryParams } from './direct-api.js';
 import { fetchDoubaoCredit } from './credit.js';
@@ -32,6 +33,7 @@ import { createSlotLimiter } from './limits.mjs';
 import { mergeCatalog, modelListPayload } from './catalog.mjs';
 import { decodeAnthropicRequest, createAnthropicSink, collectImageBlocks, messagesHaveImages } from './core/request.mjs';
 import { createImageUploader, resolveImageSource, ImageUploadError } from './image-upload.mjs';
+import { fetchQuotaView, createCheckinService, QUOTA_TIMEOUT_MS, CHECKIN_TIMEOUT_MS } from './quota.mjs';
 import { finishAcpStreamError, finishChatStreamError } from './core/stream-errors.mjs';
 import { decodeOpenAIChatRequest, createOpenAIChatSink, openaiErrorBody } from './core/openai-chat.mjs';
 import { createResponseStore, responseOwner, ResponseStoreError } from './responses-store.mjs';
@@ -52,6 +54,12 @@ const limiter = createSlotLimiter({ config: cfg.limits });
 const responseStore = createResponseStore({ dataDir: DATA_DIR });
 const apiOwner = responseOwner(cfg.apiKey || '');
 const imageUploader = createImageUploader({ baseUrl: DIRECT_BASE_URL });
+const quotaTimeoutMs = Number(cfg.quotaTimeoutMs) > 0 ? Number(cfg.quotaTimeoutMs) : QUOTA_TIMEOUT_MS;
+const checkinTimeoutMs = Number(cfg.checkinTimeoutMs) > 0 ? Number(cfg.checkinTimeoutMs) : CHECKIN_TIMEOUT_MS;
+const checkinService = createCheckinService({
+  execImpl: execFile, scriptPath: path.join(__dirname, 'checkin.mjs'), cwd: __dirname, timeoutMs: checkinTimeoutMs,
+});
+let lastBenefits = { quota: null, checkin: null };
 const SLOT_COUNT = Math.max(1, Number(cfg.slots) || 2);
 initProfiles(SLOT_COUNT); // 建 cli-profiles/slot-*/ 目录（ACP 多账号用）
 const slots = []; // index 1..SLOT_COUNT
@@ -1041,6 +1049,43 @@ async function handleAdminModels(req, res, url) {
   json(res, 200, { ...mergeCatalog(entries), generatedAt: new Date().toISOString() });
 }
 
+/** GET /admin/quota[?slot=N]：逐槽汇总官方额度窗口（单槽失败不影响其它槽）。 */
+async function handleAdminQuota(req, res, url) {
+  const only = Number(url.searchParams.get('slot') || 0);
+  const list = only ? slots.filter((s) => s.index === only) : slots;
+  if (only && list.length === 0) return json(res, 400, { error: 'invalid slot' });
+  const out = await Promise.all(list.map(async (slot) => {
+    let cookie = '';
+    try { cookie = await slot.auth.resolveCookie(); } catch { cookie = ''; }
+    if (!cookie) return { slot: slot.index, loggedIn: false, ok: false, windows: [], code: 'not_logged_in', error: '未登录' };
+    try {
+      const view = await fetchQuotaView({
+        cookie, baseUrl: DIRECT_BASE_URL, query: buildQueryParams(slot.auth.deviceParams()).toString(), timeoutMs: quotaTimeoutMs,
+      });
+      return { slot: slot.index, loggedIn: true, ok: true, windows: view.windows, source: view.source, updatedAt: view.updatedAt };
+    } catch (e) {
+      return { slot: slot.index, loggedIn: true, ok: false, windows: [], code: e?.code || 'quota_upstream_error', error: String(e?.message || e).slice(0, 200) };
+    }
+  }));
+  lastBenefits.quota = { generatedAt: new Date().toISOString(), slots: out };
+  return json(res, 200, lastBenefits.quota);
+}
+
+/** POST /admin/checkin：包装 checkin.mjs，返回官方回查状态；超时/失败分类映射 HTTP 状态。 */
+async function handleAdminCheckin(req, res) {
+  let body = {};
+  const raw = (await readBody(req)).toString('utf8').trim();
+  if (raw) {
+    try { body = JSON.parse(raw); } catch { return json(res, 400, { ok: false, code: 'invalid_json', error: 'invalid json' }); }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { ok: false, code: 'invalid_json', error: 'invalid json' });
+  }
+  const result = await checkinService.runCheckin({ dryRun: body.dryRun === true });
+  lastBenefits.checkin = { at: result.at || new Date().toISOString(), result };
+  if (result.code === 'checkin_timeout') return json(res, 504, result);
+  if (result.code === 'checkin_failed' || result.code === 'checkin_invalid_output') return json(res, 502, result);
+  return json(res, 200, result);
+}
+
 async function handleBalances(req, res) {
   const out = await Promise.all(slots.map(async (slot) => {
     try {
@@ -1124,6 +1169,12 @@ const server = http.createServer(async (req, res) => {
       if (url.pathname === '/admin/balances') return await handleBalances(req, res);
       if (url.pathname === '/admin/usage' && req.method === 'GET') return json(res, 200, usageLog.summary({ days: Number(url.searchParams.get('days') || 7) }));
       if (url.pathname === '/admin/models' && req.method === 'GET') return await handleAdminModels(req, res, url);
+      if (url.pathname === '/admin/quota' && req.method === 'GET') return await handleAdminQuota(req, res, url);
+      if (url.pathname === '/admin/checkin' && req.method === 'POST') return await handleAdminCheckin(req, res);
+      if (url.pathname === '/admin/benefits' && req.method === 'GET') {
+        if (!(cfg.benefits && cfg.benefits.enabled === true)) return json(res, 404, { error: 'not found' });
+        return json(res, 200, { enabled: true, quota: lastBenefits.quota, checkin: lastBenefits.checkin });
+      }
       if (url.pathname === '/admin/accounts') return await handleAdminAccounts(req, res);
       if (url.pathname === '/admin/logout' && req.method === 'POST') {
         const slotIdx = Number(url.searchParams.get('slot') || '1');
