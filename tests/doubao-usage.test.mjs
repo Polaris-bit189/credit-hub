@@ -72,3 +72,41 @@ test('usage: 坏行忽略；超出保留期的旧文件被清理；days 窗口�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('usage: 危险维度 key（__proto__/constructor/toString）各自成桶且不污染原型', () => {
+  const dir = tmpDir();
+  try {
+    const t = Date.UTC(2026, 11, 30, 17, 0, 0);
+    const log = createUsageLog({ dataDir: dir, now: () => t });
+    log.record({ channel: '__proto__', ok: true, status: 200, model: '__proto__', account: 'constructor', inputTokens: 1, outputTokens: 1 });
+    log.record({ channel: 'constructor', ok: true, status: 200, model: 'constructor', account: 'toString', inputTokens: 2, outputTokens: 2 });
+    log.record({ channel: 'toString', ok: false, status: 500, model: 'toString', account: '__proto__', inputTokens: 3, outputTokens: 0 });
+    const s = log.summary({ days: 1 });
+    assert.equal(Object.getPrototypeOf(s.byModel), null);
+    assert.equal(Object.getPrototypeOf(s.byAccount), null);
+    assert.equal(Object.getPrototypeOf(s.byChannel), null);
+    assert.equal(s.byModel['__proto__'].requests, 1);
+    assert.equal(s.byModel['constructor'].requests, 1);
+    assert.equal(s.byModel['toString'].requests, 1);
+    assert.equal(s.byModel['toString'].errors, 1);
+    assert.equal(s.byModel['toString'].inputTokens, 3);
+    assert.equal(s.byAccount['constructor'].ok, 1);
+    assert.equal(s.byAccount['toString'].ok, 1);
+    assert.equal(s.byAccount['__proto__'].errors, 1);
+    assert.equal(s.byChannel['__proto__'].requests, 1);
+    assert.equal(s.byChannel['constructor'].ok, 1);
+    assert.equal(s.byChannel['toString'].errors, 1);
+
+    assert.equal(({}).requests, undefined);
+    assert.equal(Object.prototype.requests, undefined);
+    const json = JSON.stringify(s);
+    const parsed = JSON.parse(json);
+    assert.equal(parsed.byModel['__proto__'].requests, 1);
+    assert.equal(parsed.byModel['constructor'].ok, 1);
+    assert.equal(parsed.byModel['toString'].errors, 1);
+    assert.equal(parsed.byAccount['__proto__'].errors, 1);
+    assert.equal(parsed.byChannel['__proto__'].ok, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

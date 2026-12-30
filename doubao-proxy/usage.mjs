@@ -64,7 +64,9 @@ export function createUsageLog({ dataDir, now = () => Date.now(), retentionDays 
     const sinceDay = usageDay(now() - (span - 1) * DAY_MS);
     const out = {
       days: span, sinceDay, total: 0, ok: 0, errors: 0, inputTokens: 0, outputTokens: 0,
-      avgDurationMs: 0, avgTtftMs: 0, byDay: {}, byChannel: {}, byModel: {}, byAccount: {},
+      avgDurationMs: 0, avgTtftMs: 0,
+      // 维度桶用无原型对象，避免 __proto__/constructor/toString 等 key 触发原型链碰撞
+      byDay: Object.create(null), byChannel: Object.create(null), byModel: Object.create(null), byAccount: Object.create(null),
     };
     let durSum = 0, durCount = 0, ttftSum = 0, ttftCount = 0;
     let names = [];

@@ -184,6 +184,8 @@ async function handleAcpMessages(req, res, payload) {
   // 豆包 ACP 不回传 token 用量：按请求/响应文本做本地估算，至少让客户端有数可显。
   // 用实际注入的 schema 体积（核心工具）估算，而非全量 tools。
   const inputEstimate = estimateTokens(promptText + guide + JSON.stringify(toBridgeTools(payload.tools || []))) || 1;
+  // 失败路径也记录本地估算输入 token
+  if (metrics) metrics.inputEstimate = inputEstimate;
 
   let nextIndex = 0;   // 下一个可用 content block 下标
   let openType = null; // 当前打开的块类型：'thinking' | 'text' | null
@@ -280,7 +282,7 @@ async function handleAcpMessages(req, res, payload) {
   let outcome = null;
   let usedKey = '';
   for (const acct of candidates) {
-    if (clientGone) return;
+    if (clientGone) { if (metrics) metrics.ok = false; return; }
     const acctName = acct.key || 'default';
     const lease = await limiter.acquire(acctName, { large });
     if (!lease.ok) {
@@ -321,7 +323,7 @@ async function handleAcpMessages(req, res, payload) {
   if (!outcome) {
     outcome = { type: 'error', message: tried.length ? `所有豆包账号都被限额跳过: ${tried.join(' | ')}` : 'doubao ACP error' };
   }
-  if (clientGone) { stopHeartbeat(); return; }
+  if (clientGone) { if (metrics) metrics.ok = false; stopHeartbeat(); return; }
   stopHeartbeat();
   const acctLabel = (outcome && outcome.accountKey) || usedKey || 'default';
   try { if (!res.headersSent) res.setHeader('x-doubao-account', acctLabel); } catch {}
@@ -410,11 +412,16 @@ async function handleMessages(req, res) {
   const metrics = { startedAt: Date.now(), ttftMs: null, reuse: false, account: '', channel: 'chat', inputEstimate: null, outputTokens: null, ok: undefined };
   try {
     await dispatchMessages(req, res, payload, metrics);
+  } catch (e) {
+    // 异常路径在 finally 记录前标记失败，避免 500 异常被记成 200 成功
+    metrics.ok = false;
+    if (!res.headersSent) metrics.errorStatus = 500;
+    throw e;
   } finally {
     usageLog.record({
       channel: metrics.channel,
-      ok: metrics.ok !== false && res.statusCode >= 200 && res.statusCode < 400,
-      status: res.statusCode,
+      ok: metrics.ok === true || (metrics.ok !== false && res.statusCode >= 200 && res.statusCode < 400),
+      status: metrics.errorStatus ?? res.statusCode,
       model: String(payload.model || ''),
       account: metrics.account || String(res.getHeader?.('x-doubao-account') || ''),
       durationMs: Date.now() - metrics.startedAt,
@@ -703,7 +710,7 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
   };
 
   for (const slot of chatOrder) {
-    if (clientGone) return true;
+    if (clientGone) { if (metrics) metrics.ok = false; return true; }
     let hasCookie = false;
     try { hasCookie = !!(await slot.auth.resolveCookie()); } catch {}
     if (!hasCookie) { chatTried.push(`slot${slot.index}: 未登录`); continue; }
@@ -767,7 +774,7 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
     }
   }
 
-  if (clientGone) return true;
+  if (clientGone) { if (metrics) metrics.ok = false; return true; }
   if (fallback) return false; // 直连失败不写响应，交给 ACP 兜底
   if (preferred) { try { if (!res.headersSent) res.setHeader('x-doubao-account', preferred); } catch {} }
   if (metrics) metrics.ok = false;
