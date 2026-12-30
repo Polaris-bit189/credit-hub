@@ -142,7 +142,7 @@ test('task1: constants, exports, ImageUploadError, crc32Hex, allowedUploadHost, 
   assert.equal(typeof signed.Authorization, 'string');
   assert.match(signed.Authorization, /^AWS4-HMAC-SHA256 /);
   assert.ok(signed.Authorization.includes('Credential=AKTEST/'), 'credential access key in Authorization');
-  assert.ok(signed.Authorization.includes('Signature=5784b9ca07575df8393fe28d6e3b29a59c2051ddc92b130d87964897007d044'), `unexpected Authorization: ${signed.Authorization}`);
+  assert.ok(signed.Authorization.includes('Signature=5784b9ca07575df8393fe28d6e3b29a59c2051ddc92b130d879d64897007d044'), `unexpected Authorization: ${signed.Authorization}`);
 
   const body = Buffer.from('{"SessionKey":"session-1"}');
   const signedPost = iu.signImagexRequest({

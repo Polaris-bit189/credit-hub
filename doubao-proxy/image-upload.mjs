@@ -1,0 +1,315 @@
+/**
+ * 豆包图片上传（移植自 DoubaoWork2API image_upload.py）：
+ * /alice/resource/prepare_upload → ImageX ApplyImageUpload → transfer → CommitImageUpload → /alice/resource/register。
+ * 纯 Node 内置模块；fetch/now/uuid 可注入，便于单测。Cookie 只发豆包 API，ImageX/存储域名只带短时 STS 签名。
+ */
+import crypto from 'node:crypto';
+
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+export const IMAGE_UPLOAD_TIMEOUT_MS = 30000;
+export const IMAGE_UPLOAD_PATHS = Object.freeze({
+  prepare: '/alice/resource/prepare_upload',
+  register: '/alice/resource/register',
+});
+const IMAGE_MIME_TYPES = Object.freeze(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+export class ImageUploadError extends Error {
+  constructor(message, { code = 'image_upload_failed', status = 0, stage = '' } = {}) {
+    super(message);
+    this.name = 'ImageUploadError';
+    this.code = code;
+    this.status = status;
+    this.stage = stage;
+  }
+}
+
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+
+/** IEEE CRC32（8 位小写 hex）。 */
+export function crc32Hex(bytes) {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes || []);
+  let crc = 0xffffffff;
+  for (const b of buf) crc = (CRC_TABLE[(crc ^ b) & 0xff] ^ (crc >>> 8)) >>> 0;
+  return ((crc ^ 0xffffffff) >>> 0).toString(16).padStart(8, '0');
+}
+
+function sniffMime(buf) {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) return 'image/png';
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  if (buf.length >= 6 && (buf.toString('ascii', 0, 6) === 'GIF87a' || buf.toString('ascii', 0, 6) === 'GIF89a')) return 'image/gif';
+  return '';
+}
+
+export function allowedUploadHost(host, { imagex = false } = {}) {
+  if (typeof host !== 'string' || host === '' || /[/@:]/.test(host)) {
+    throw new ImageUploadError('豆包返回了非法的图片上传域名', { code: 'image_upload_failed', status: 502, stage: 'host' });
+  }
+  const name = host.toLowerCase();
+  const ok = imagex
+    ? (name === 'imagex.bytedanceapi.com' || name === 'imagex.volcengineapi.com')
+    : ['snssdk.com', 'byteimg.com', 'volces.com'].some((suffix) => name.endsWith('.' + suffix));
+  if (!ok) throw new ImageUploadError('豆包返回了不受支持的图片上传域名', { code: 'image_upload_failed', status: 502, stage: 'host' });
+  return 'https://' + name;
+}
+
+function rfc3986(v) {
+  return encodeURIComponent(String(v)).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
+export function imagexQuery(params = {}) {
+  return Object.keys(params).sort().map((k) => `${rfc3986(k)}=${rfc3986(params[k])}`).join('&');
+}
+
+export function signImagexRequest({ method, params, credentials, body = Buffer.alloc(0), now = new Date() } = {}) {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body || ''), 'utf8');
+  const timestamp = now.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+  const day = timestamp.slice(0, 8);
+  const scope = `${day}/cn-north-1/imagex/aws4_request`;
+  const headers = { 'x-amz-date': timestamp, 'x-amz-security-token': credentials.session_token };
+  if (buf.length > 0) headers['x-amz-content-sha256'] = crypto.createHash('sha256').update(buf).digest('hex');
+  const names = Object.keys(headers).sort();
+  const signedHeaders = names.join(';');
+  const canonicalHeaders = names.map((n) => `${n}:${headers[n]}\n`).join('');
+  const query = imagexQuery(params);
+  const payloadHash = crypto.createHash('sha256').update(buf).digest('hex');
+  const canonical = [String(method).toUpperCase(), '/', query, canonicalHeaders, signedHeaders, payloadHash].join('\n');
+  const toSign = ['AWS4-HMAC-SHA256', timestamp, scope, crypto.createHash('sha256').update(canonical).digest('hex')].join('\n');
+  let key = Buffer.from('AWS4' + credentials.secret_key);
+  for (const part of [day, 'cn-north-1', 'imagex', 'aws4_request']) key = crypto.createHmac('sha256', key).update(part).digest();
+  const signature = crypto.createHmac('sha256', key).update(toSign).digest('hex');
+  headers.Authorization = `AWS4-HMAC-SHA256 Credential=${credentials.access_key}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+  return headers;
+}
+
+export function attachmentOf(uploaded) {
+  const format = String(uploaded?.mimeType || '').split('/')[1] || '';
+  return {
+    type: 1,
+    identifier: uploaded.identifier,
+    image: {
+      name: uploaded.filename,
+      uri: uploaded.uri,
+      image_ori: { url: '', width: uploaded.width || 0, height: uploaded.height || 0, format, url_formats: {} },
+    },
+    parse_state: 1, review_state: 1, upload_status: 1, progress: 100, src: '',
+  };
+}
+
+export function buildAttachmentBlock(attachments, { id = crypto.randomUUID() } = {}) {
+  return {
+    block_type: 10052, block_id: id, parent_id: '', meta_info: [], extra_info: {}, append_fields: [],
+    content: { attachment_block: { attachments }, pc_event_block: '' },
+  };
+}
+
+export function validateImageBytes({ data, mimeType, filename, maxBytes = MAX_IMAGE_BYTES } = {}) {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data || []);
+  const mt = String(mimeType || '').toLowerCase();
+  if (!IMAGE_MIME_TYPES.includes(mt)) {
+    throw new ImageUploadError(`不支持的图片类型: ${mt || '(空)'}`, { code: 'invalid_image_input', status: 400, stage: 'input' });
+  }
+  if (buf.length === 0) throw new ImageUploadError('图片数据不能为空', { code: 'invalid_image_input', status: 400, stage: 'input' });
+  if (buf.length > maxBytes) throw new ImageUploadError('图片超过大小上限', { code: 'image_too_large', status: 413, stage: 'input' });
+  const actual = sniffMime(buf);
+  if (!actual || actual !== mt) {
+    throw new ImageUploadError('不支持的图片数据：内容与声明的 media_type 不符', { code: 'invalid_image_input', status: 400, stage: 'input' });
+  }
+  const ext = mt.split('/')[1] === 'jpeg' ? 'jpg' : mt.split('/')[1];
+  const safeName = typeof filename === 'string' && filename.trim() ? filename.trim().slice(0, 120) : `image.${ext}`;
+  return { data: buf, mimeType: mt, filename: safeName };
+}
+
+export function parseImageDataUrl(url, { maxBytes = MAX_IMAGE_BYTES } = {}) {
+  const m = /^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/i.exec(String(url || ''));
+  if (!m) throw new ImageUploadError('不支持的图片 data URL', { code: 'invalid_image_input', status: 400, stage: 'input' });
+  return validateImageBytes({ data: Buffer.from(m[2], 'base64'), mimeType: m[1].toLowerCase(), maxBytes });
+}
+
+function cookieValue(cookie, name) {
+  for (const part of String(cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim();
+  }
+  return '';
+}
+
+export async function resolveImageSource(source, { fetchImpl = (...a) => fetch(...a), timeoutMs = 20000, maxBytes = MAX_IMAGE_BYTES } = {}) {
+  if (!source || typeof source !== 'object') throw new ImageUploadError('不支持的图片 source', { code: 'invalid_image_input', status: 400, stage: 'input' });
+  if (source.type === 'base64') {
+    return validateImageBytes({ data: Buffer.from(String(source.data || ''), 'base64'), mimeType: String(source.media_type || '').toLowerCase(), maxBytes });
+  }
+  if (source.type !== 'url') throw new ImageUploadError('不支持的图片 source 类型', { code: 'invalid_image_input', status: 400, stage: 'input' });
+  const url = String(source.url || '');
+  if (/^data:/i.test(url)) return parseImageDataUrl(url, { maxBytes });
+  let parsed;
+  try { parsed = new URL(url); } catch { throw new ImageUploadError('不支持的图片 URL', { code: 'invalid_image_input', status: 400, stage: 'input' }); }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new ImageUploadError('不支持的图片 URL 协议', { code: 'invalid_image_input', status: 400, stage: 'input' });
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => { try { controller.abort(); } catch {} }, timeoutMs);
+  let res;
+  try {
+    res = await fetchImpl(url, { method: 'GET', redirect: 'follow', signal: controller.signal });
+  } catch (e) {
+    if (e?.name === 'AbortError' || e?.code === 'ABORT_ERR') throw new ImageUploadError('图片下载超时', { code: 'image_timeout', status: 504, stage: 'download' });
+    throw new ImageUploadError('图片下载失败', { code: 'image_download_failed', status: 502, stage: 'download' });
+  } finally { clearTimeout(timer); }
+  const status = Number(res?.status || 0);
+  if (!res?.ok) throw new ImageUploadError(`图片下载失败（HTTP ${status}）`, { code: 'image_download_failed', status: 502, stage: 'download' });
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > maxBytes) throw new ImageUploadError('图片超过大小上限', { code: 'image_too_large', status: 413, stage: 'download' });
+  const ct = String(res.headers?.get?.('content-type') || '').split(';')[0].trim().toLowerCase();
+  const mime = IMAGE_MIME_TYPES.includes(ct) ? ct : sniffMime(buf);
+  return validateImageBytes({ data: buf, mimeType: mime, maxBytes });
+}
+
+export function createImageUploader({
+  fetchImpl = (...a) => fetch(...a), baseUrl = 'https://www.doubao.com',
+  timeoutMs = IMAGE_UPLOAD_TIMEOUT_MS, maxBytes = MAX_IMAGE_BYTES,
+  now = () => new Date(), uuid = () => crypto.randomUUID(),
+} = {}) {
+  const base = String(baseUrl || 'https://www.doubao.com').replace(/\/+$/, '');
+
+  async function request(url, init, stage) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => { try { controller.abort(); } catch {} }, timeoutMs);
+    try {
+      return await fetchImpl(url, { ...init, signal: controller.signal });
+    } catch (e) {
+      if (e?.name === 'AbortError' || e?.code === 'ABORT_ERR') throw new ImageUploadError('豆包图片上传超时', { code: 'image_timeout', status: 504, stage });
+      throw new ImageUploadError('豆包图片接口连接失败', { code: 'image_upload_failed', status: 502, stage });
+    } finally { clearTimeout(timer); }
+  }
+  function classifyStatus(status, stage) {
+    // 401/403 与 3xx 重定向都视为登录态失效
+    if (status === 401 || status === 403 || (status >= 300 && status < 400)) {
+      return new ImageUploadError('豆包图片上传登录已失效', { code: 'image_login_required', status: 401, stage });
+    }
+    if (status === 429) return new ImageUploadError('豆包图片上传被限流', { code: 'image_rate_limited', status: 502, stage });
+    return new ImageUploadError(`豆包图片接口返回 HTTP ${status}`, { code: 'image_upload_failed', status: 502, stage });
+  }
+  async function parseUploadResponse(res, stage) {
+    const status = Number(res?.status || 0);
+    if (!res?.ok) throw classifyStatus(status, stage);
+    let text = '';
+    try { text = await res.text(); } catch { throw new ImageUploadError(`豆包图片 ${stage} 读取失败`, { code: 'image_upload_failed', status: 502, stage }); }
+    let body;
+    try { body = JSON.parse(text); } catch { throw new ImageUploadError(`豆包图片 ${stage} 返回了非 JSON`, { code: 'image_upload_failed', status: 502, stage }); }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ImageUploadError(`豆包图片 ${stage} 响应格式异常`, { code: 'image_upload_failed', status: 502, stage });
+    const meta = body.ResponseMetadata || {};
+    if (typeof meta === 'object' && meta && meta.Error) throw new ImageUploadError(`豆包图片 ${stage} 被上游拒绝`, { code: 'image_upload_failed', status: 502, stage });
+    return body;
+  }
+
+  async function upload({ cookie, image, queryParams = '' } = {}) {
+    const normalized = validateImageBytes({ ...(image || {}), maxBytes });
+    const q = queryParams instanceof URLSearchParams ? queryParams.toString() : String(queryParams || '');
+    const qs = q ? '?' + q : '';
+    const csrf = cookieValue(cookie, 'passport_csrf_token') || cookieValue(cookie, 'passport_csrf_token_default');
+    const apiHeaders = {
+      accept: 'application/json, text/plain, */*',
+      'content-type': 'application/json',
+      'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 DoubaoCli/2.42.1',
+      origin: base, referer: base + '/chat/', 'agw-js-conv': 'str',
+      cookie: String(cookie || ''),
+      ...(csrf ? { 'x-tt-passport-csrf-token': csrf } : {}),
+    };
+    async function apiPost(path, payload, stage) {
+      const res = await request(`${base}${path}${qs}`, { method: 'POST', headers: apiHeaders, body: JSON.stringify(payload) }, stage);
+      const body = await parseUploadResponse(res, stage);
+      const data = body.data;
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new ImageUploadError('豆包图片接口没有返回资源数据', { code: 'image_upload_failed', status: 502, stage });
+      return data;
+    }
+
+    const prepared = await apiPost(IMAGE_UPLOAD_PATHS.prepare, { tenant_id: '5', scene_id: '5', resource_type: 2 }, 'prepare');
+    const imagexBase = allowedUploadHost(prepared.upload_host, { imagex: true });
+    const credentials = prepared.upload_auth_token;
+    const serviceId = prepared.service_id;
+    if (!credentials || typeof credentials !== 'object' || !['access_key', 'secret_key', 'session_token'].every((k) => typeof credentials[k] === 'string' && credentials[k])) {
+      throw new ImageUploadError('豆包图片接口返回的 upload_auth_token 不完整', { code: 'image_upload_failed', status: 502, stage: 'prepare' });
+    }
+    if (typeof serviceId !== 'string' || !serviceId) throw new ImageUploadError('豆包图片接口返回的 service_id 不合法', { code: 'image_upload_failed', status: 502, stage: 'prepare' });
+
+    const name = normalized.filename;
+    const ext = name.includes('.') ? '.' + name.split('.').pop() : `.${normalized.mimeType.split('/')[1]}`;
+    const applyParams = {
+      Action: 'ApplyImageUpload', Version: '2018-08-01', ServiceId: serviceId,
+      FileSize: String(normalized.data.length), FileExtension: ext,
+      s: crypto.randomBytes(6).toString('hex'), device_platform: 'web',
+    };
+    const applyRes = await request(`${imagexBase}/?${imagexQuery(applyParams)}`, {
+      method: 'GET', headers: signImagexRequest({ method: 'GET', params: applyParams, credentials, now: now() }),
+    }, 'apply');
+    const applied = await parseUploadResponse(applyRes, 'apply');
+    let uri, sessionKey, uploadAuth, uploadBase;
+    try {
+      const address = applied.Result.UploadAddress;
+      const info = address.StoreInfos[0];
+      uploadBase = allowedUploadHost(address.UploadHosts[0]);
+      uri = info.StoreUri;
+      sessionKey = address.SessionKey;
+      uploadAuth = info.Auth;
+      if (![uri, sessionKey, uploadAuth].every((v) => typeof v === 'string' && v)) throw new Error('missing');
+      if (uri.startsWith('/') || uri.split('/').includes('..') || /^[a-z][a-z0-9+.-]*:/i.test(uri)) throw new Error('bad uri');
+    } catch {
+      throw new ImageUploadError('豆包返回的图片上传地址不完整', { code: 'image_upload_failed', status: 502, stage: 'apply' });
+    }
+    const encodedUri = uri.split('/').map(encodeURIComponent).join('/');
+    const transferRes = await request(`${uploadBase}/upload/v1/${encodedUri}`, {
+      method: 'POST',
+      headers: {
+        Authorization: uploadAuth,
+        'Content-CRC32': crc32Hex(normalized.data),
+        'Content-Type': 'application/octet-stream',
+      },
+      body: normalized.data,
+    }, 'transfer');
+    const transferred = await parseUploadResponse(transferRes, 'transfer');
+    if (!['0', '2000'].includes(String(transferred.code ?? 2000))) {
+      throw new ImageUploadError('豆包图片上传被拒绝', { code: 'image_transfer_failed', status: 502, stage: 'transfer' });
+    }
+    const commitParams = { Action: 'CommitImageUpload', Version: '2018-08-01', ServiceId: serviceId };
+    const commitBody = Buffer.from(JSON.stringify({ SessionKey: sessionKey }), 'utf8');
+    const signed = signImagexRequest({ method: 'POST', params: commitParams, credentials, body: commitBody, now: now() });
+    signed['Content-Type'] = 'application/json';
+    const commitRes = await request(`${imagexBase}/?${imagexQuery(commitParams)}`, { method: 'POST', headers: signed, body: commitBody }, 'commit');
+    const committed = await parseUploadResponse(commitRes, 'commit');
+    const results = committed?.Result?.Results;
+    if (!Array.isArray(results) || results.length === 0 || results.some((item) => !item || item.UriStatus !== 2000)) {
+      throw new ImageUploadError('豆包图片提交未被接受', { code: 'image_commit_failed', status: 502, stage: 'commit' });
+    }
+
+    const identifier = uuid().replace(/-/g, '');
+    const digest = crypto.createHash('md5').update(normalized.data).digest('hex');
+    const registered = await apiPost(IMAGE_UPLOAD_PATHS.register, {
+      tenant_id: '5', scene_id: '5',
+      resource_list: [{
+        uri, resource_type: 2,
+        meta: { image_meta: {
+          data: { md5: digest, identifier },
+          parse_extra: {},
+          image_info: { file_name: name, format: normalized.mimeType.split('/')[1], size: normalized.data.length },
+        } },
+      }],
+    }, 'register');
+    const record = registered[uri];
+    if (!record || typeof record !== 'object' || !record.resource_id) {
+      throw new ImageUploadError('豆包图片注册没有返回 resource_id', { code: 'image_register_failed', status: 502, stage: 'register' });
+    }
+    const out = { uri, identifier, filename: name, mimeType: normalized.mimeType, width: 0, height: 0 };
+    return { ...out, attachment: attachmentOf(out) };
+  }
+
+  return { upload };
+}
