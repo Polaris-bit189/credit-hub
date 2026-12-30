@@ -9,6 +9,8 @@ import {
   pruneSelfcheckFiles, createSelfcheck, BEIJING_OFFSET_MS, DEFAULT_KEEP_DAYS,
 } from '../lib/selfcheck.mjs';
 
+const tcpOk = async () => ({ ok: true });
+
 function tmpStateDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'credit-hub-selfcheck-'));
 }
@@ -158,6 +160,7 @@ test('run(): 全健康时报告 ok，落盘且包含配置/路由/下游/账号/
       collectUiData: async () => fakeUiData(),
       probeProvider: async (name) => ({ ok: true, status: 200, ms: 12, name }),
       fetchImpl: okFetch(calls),
+      tcpProbe: tcpOk,
       now: () => bjTs(2026, 12, 30, 8, 30),
     });
     const report = await sc.run({ reason: 'schedule' });
@@ -202,6 +205,7 @@ test('run(): 配置缺 provider / 无凭据、下游挂、探活失败、签到�
       collectUiData: async () => fakeUiData({ checkin: { at: '2026-12-29T08:30:00', queue: [] } }),
       probeProvider: async (name) => (name === 'workbuddy' ? { ok: false, status: 502, detail: 'HTTP 502 upstream down' } : { ok: true, status: 200, ms: 5 }),
       fetchImpl: async (url) => (String(url).includes('8791') ? { status: 0, ok: false, error: 'ECONNREFUSED' } : { status: 200, ok: true }),
+      tcpProbe: async (host, port) => (port === 8791 ? { ok: false, error: 'ECONNREFUSED' } : { ok: true }),
       now: () => bjTs(2026, 12, 30, 9, 0),
     });
     const report = await sc.run({});
@@ -215,7 +219,7 @@ test('run(): 配置缺 provider / 无凭据、下游挂、探活失败、签到�
     assert.match(byId['route.pool-main'].detail, /loomy\(cooldown\)/);
     assert.equal(byId['downstreamhttp://127.0.0.1:8791'].status, 'fail');
     assert.equal(byId['downstreamhttp://127.0.0.1:3088'].status, 'ok');
-    assert.equal(byId['probe.workbuddy'].status, 'fail');
+    assert.equal(byId['probe.workbuddy'].status, 'warn');
     assert.match(byId['probe.workbuddy'].detail, /502/);
     assert.equal(byId['accounts.checkin'].status, 'warn');
     assert.match(byId['accounts.checkin'].detail, /2026-12-29/);
@@ -241,6 +245,7 @@ test('placeholder 占位兜底槽：没填 key 不算凭据失败、路由不 wa
       collectUiData: async () => fakeUiData(),
       probeProvider: async (name) => { called.push(name); return { ok: true, status: 200, ms: 5 }; },
       fetchImpl: okFetch(),
+      tcpProbe: tcpOk,
       now: () => bjTs(2026, 12, 30, 9, 0),
     });
     const report = await sc.run({});
@@ -266,6 +271,7 @@ test('run(): probe=false 跳过探活；探活返回 skipped 记 skip；未接 u
       collectUiData: async () => fakeUiData(),
       probeProvider: async () => { throw new Error('不应该被调用'); },
       fetchImpl: okFetch(),
+      tcpProbe: tcpOk,
       now: () => bjTs(2026, 12, 30, 9, 0),
     });
     const r1 = await sc1.run({ probe: false });
@@ -280,6 +286,7 @@ test('run(): probe=false 跳过探活；探活返回 skipped 记 skip；未接 u
       collectUiData: async () => fakeUiData(),
       probeProvider: async () => ({ ok: true, skipped: true, detail: '当日已耗尽，未探测' }),
       fetchImpl: okFetch(),
+      tcpProbe: tcpOk,
       now: () => bjTs(2026, 12, 30, 9, 0),
     });
     const r2 = await sc2.run({});
@@ -289,7 +296,8 @@ test('run(): probe=false 跳过探活；探活返回 skipped 记 skip；未接 u
     assert.equal(r2.ok, true); // skip 不算失败
 
     // 没有 collectUiData / probeProvider
-    const sc3 = createSelfcheck({ getCfg: baseCfg, describeRoutes: routesWith(), stateDir: dir, fetchImpl: okFetch(), now: () => bjTs(2026, 12, 30, 9, 0) });
+    const sc3 = createSelfcheck({ getCfg: baseCfg, describeRoutes: routesWith(), stateDir: dir, fetchImpl: okFetch(),
+      tcpProbe: tcpOk, now: () => bjTs(2026, 12, 30, 9, 0) });
     const r3 = await sc3.run({});
     assert.equal(r3.checks.find((c) => c.id === 'accounts').status, 'skip');
     assert.equal(r3.checks.find((c) => c.id === 'probe').status, 'skip');
@@ -318,6 +326,7 @@ test('run(): getCfg 抛错、collectUiData 抛错都记 fail 而不崩溃；同�
       stateDir: dir,
       collectUiData: async () => { throw new Error('下游超时'); },
       fetchImpl: okFetch(),
+      tcpProbe: tcpOk,
       now: () => bjTs(2026, 12, 30, 10, 0),
     });
     const r1 = await sc.run({ probe: false, reason: 'manual' });
@@ -333,7 +342,8 @@ test('due(): 按 state 下的结果文件判断（当天文件存在即不再跑
   const dir = tmpStateDir();
   try {
     let now = bjTs(2026, 12, 30, 8, 29);
-    const sc = createSelfcheck({ getCfg: baseCfg, describeRoutes: routesWith(), stateDir: dir, fetchImpl: okFetch(), now: () => now });
+    const sc = createSelfcheck({ getCfg: baseCfg, describeRoutes: routesWith(), stateDir: dir, fetchImpl: okFetch(),
+      tcpProbe: tcpOk, now: () => now });
     assert.equal(sc.due(), false); // 未到点且没有文件
     now = bjTs(2026, 12, 30, 8, 31);
     assert.equal(sc.due(), true);
@@ -371,6 +381,7 @@ test('repair: 探活通过但路由还在冷却 → 清冷却并复检路由', a
         resetCooldown: async (p) => { calls.push(p); skip[p] = ''; return { ok: true, detail: '探活已通过，清除冷却' }; },
       },
       fetchImpl: okFetch(),
+      tcpProbe: tcpOk,
       now: () => bjTs(2026, 12, 30, 9, 0),
     });
     const r = await sc.run({});
@@ -398,6 +409,7 @@ test('repair: 探活失败时不清冷却', async () => {
       probeProvider: async (name) => (name === 'loomy' ? { ok: false, status: 429, detail: 'HTTP 429 busy' } : { ok: true, status: 200, ms: 5 }),
       repairers: { resetCooldown: async (p) => { calls.push(p); return { ok: true, detail: 'x' }; } },
       fetchImpl: okFetch(),
+      tcpProbe: tcpOk,
       now: () => bjTs(2026, 12, 30, 9, 0),
     });
     const r = await sc.run({});
@@ -432,6 +444,7 @@ test('repair: 当日耗尽标记被验真后清除 → 重探并把探活项更�
         clearExhausted: async (p) => { marked = false; return { ok: true, detail: `探活通过，已清除 ${p} 的耗尽标记` }; },
       },
       fetchImpl: okFetch(),
+      tcpProbe: tcpOk,
       now: () => bjTs(2026, 12, 30, 9, 0),
     });
     const r = await sc.run({});
@@ -465,6 +478,7 @@ test('repair: 签到缺失时重跑并复检；下游挂了触发重启；repair
       fetchImpl: async (url) => (String(url).includes('8791') && !downstreamUp
         ? { status: 0, ok: false, error: 'ECONNREFUSED' }
         : { status: 200, ok: true }),
+      tcpProbe: async (host, port) => (port === 8791 && !downstreamUp ? { ok: false, error: 'ECONNREFUSED' } : { ok: true }),
       now: () => bjTs(2026, 12, 30, 9, 0),
     });
     // repair=false：只检不修
@@ -504,6 +518,7 @@ test('repair: MiniMax token 临期 WARN 触发刷新并复检账号项', async (
         refreshTokens: async () => { called.push('refresh'); expired = false; return { ok: true, detail: '已刷新 1 个号: mm1' }; },
       },
       fetchImpl: okFetch(),
+      tcpProbe: tcpOk,
       now: () => now,
     });
     const r = await sc.run({});
@@ -527,6 +542,7 @@ test('repair: 修复钩子抛错不崩，记为失败并继续跑完；不存在
         resetCooldown: async () => ({ ok: false, detail: '不应被调用' }),
       },
       fetchImpl: okFetch(),
+      tcpProbe: tcpOk,
       now: () => bjTs(2026, 12, 30, 9, 0),
     });
     const r = await sc.run({});

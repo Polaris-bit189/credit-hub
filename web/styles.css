@@ -150,6 +150,13 @@ body.modal-open{overflow:hidden}
 button.btn.ghost{background:none}
 button.btn.danger:hover{border-color:var(--bad);color:var(--bad)}
 .nav-add{margin-top:12px;width:100%}
+/* 卡片每行的移除按钮：低调发丝边，hover 变红 */
+.row-del{flex:none;background:none;border:1px solid var(--border);border-radius:var(--radius-md);color:var(--fg-4);font-size:11px;padding:2px 8px;cursor:pointer;font-family:inherit;white-space:nowrap}
+.row-del:hover{border-color:var(--bad);color:var(--bad)}
+/* 弹窗内各源的官方入口链接 */
+.acct-links{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:12px;padding-top:10px;border-top:1px solid var(--border-soft);font-size:12px}
+.acct-link{color:var(--accent-text);text-decoration:none;border:1px solid var(--border);border-radius:999px;padding:2px 10px}
+.acct-link:hover{border-color:var(--accent);color:var(--fg)}
 /* ===== 窄屏折叠 ===== */
 @media (max-width:860px){
   .app{flex-direction:column}

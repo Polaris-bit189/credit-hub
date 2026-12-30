@@ -160,6 +160,30 @@ function renderGinka(gk, d){
   }
 }
 
+function delBtn(provider, key, label){
+  return '<button class="row-del" data-rm="'+esc(provider)+'" data-key="'+esc(key)+'" data-label="'+esc(label||key)+'" title="移除该账号">移除</button>';
+}
+async function removeAccount(provider, key, label){
+  if(!window.confirm('确定移除 '+(label||key)+' 这个账号？')) return false;
+  if(window._rmBusy) return false;
+  window._rmBusy=true;
+  try{
+    const r=await post('/admin/account/remove',{provider,key});
+    if(!r.ok){ window.alert(r.error||'移除失败'); return false; }
+    const st=document.getElementById('acctStatus');
+    if(st){ st.className='acct-status ok'; st.textContent='已移除 '+(label||key); }
+    if(acctData) acctRefresh();
+    load();
+    return true;
+  }catch(e){ window.alert('移除失败：'+(e&&e.message||e)); return false; }
+  finally{ window._rmBusy=false; }
+}
+document.addEventListener('click', (e)=>{
+  const b=e.target.closest('[data-rm]'); if(!b) return;
+  e.preventDefault();
+  removeAccount(b.dataset.rm, b.dataset.key, b.dataset.label||'');
+});
+
 function renderWorkbuddy(wb, d){
   const el=document.getElementById('c-workbuddy'); if(!el) return;
   const acc=(d.workbuddy&&d.workbuddy.accounts)||[];
@@ -175,9 +199,11 @@ function renderWorkbuddy(wb, d){
   });
   let rows='';
   acc.forEach(a=>{
+    const k=String(a.userId||a.email||'');
     rows+='<div class="row"><span class="grow mono">'+esc(a.email||a.userId||'')+'</span>'
       +'<span class="val">可用 <b>'+fmt(a.available)+'</b><span class="muted"> · 本月已花 '+fmt(a.used)+' · 领取 '+fmt(a.capacity)+'</span></span>'
-      +'<span class="badge '+(a.checkedToday?'ok':'warn')+'">'+(a.checkedToday?'已签':'待签')+'</span></div>';
+      +'<span class="badge '+(a.checkedToday?'ok':'warn')+'">'+(a.checkedToday?'已签':'待签')+'</span>'
+      +'<button class="row-del" data-rm="workbuddy" data-key="'+esc(k)+'" data-label="'+esc(a.email||a.userId||'')+'" title="移除该 WorkBuddy 账号">移除</button></div>';
   });
   if(!acc.length) rows+='<div class="muted">暂无账号</div>';
   const soonTxt = soonest ? (expiryDaysText(soonest)||'—') : '无';
@@ -254,7 +280,8 @@ function renderDoubao(db, d){
     if(!s.loggedIn) t='<span class="badge warn">未登录</span>';
     else if(s.remaining===null||s.remaining===undefined) t='<span class="badge bad">查询失败</span>';
     else t='<span class="val">可用 <b>'+fmt(s.remaining)+'</b> 积分</span>';
-    rows+='<div class="row"><span class="grow">slot '+s.slot+'</span>'+t+'</div>';
+    rows+='<div class="row"><span class="grow">slot '+s.slot+'</span>'+t
+      +(s.loggedIn?delBtn('doubao', String(s.slot), '豆包 slot '+s.slot):'')+'</div>';
   });
   if(!slots.length) rows+='<div class="muted">暂无账号槽</div>';
   const mHtml = metrics(
@@ -312,9 +339,11 @@ function renderLoomy(lm, d){
   acc.forEach(a=>{
     const ci=a.dailyCheckIn||{};
     const checked = ci.status==='claimed';
+    const k=String(a.userId||a.phone||'');
     rows+='<div class="row"><span class="grow mono">'+esc(a.phone||a.userId||'')+'</span>'
       +'<span class="val">可用 <b>'+fmt((a.permanent||0)+(a.daily||0))+'</b><span class="muted"> · 今日 '+fmt(a.daily)+' · 永久 '+fmt(a.permanent)+'</span></span>'
-      +'<span class="badge '+(checked?'ok':'warn')+'">'+(checked?'已签':'待签')+'</span></div>';
+      +'<span class="badge '+(checked?'ok':'warn')+'">'+(checked?'已签':'待签')+'</span>'
+      +delBtn('loomy', k, a.phone||a.userId||'')+'</div>';
   });
   if(!acc.length) rows+='<div class="muted">暂无账号</div>';
   const mHtml = metrics(
@@ -367,9 +396,11 @@ function renderMinimax(mm, d){
   let rows='';
   acc.forEach(a=>{
     const closed = a.expiresAt && new Date(a.expiresAt).getTime() < Date.now();
+    const k=String(a.uid||a.name||'');
     rows+='<div class="row"><span class="grow mono">'+esc(a.name||a.uid||'')+'</span>'
       +'<span class="val">可用 <b>'+fmt(a.credit===null||a.credit===undefined?'—':Math.round(a.credit*100)/100)+'</b> 积分</span>'
-      +'<span class="badge '+(closed?'warn':'ok')+'">'+(closed?'token 过期':'可用')+'</span></div>';
+      +'<span class="badge '+(closed?'warn':'ok')+'">'+(closed?'token 过期':'可用')+'</span>'
+      +delBtn('minimax', k, a.name||a.uid||'')+'</div>';
   });
   if(!acc.length) rows+='<div class="muted">暂无账号</div>';
   const mHtml = metrics(
@@ -438,7 +469,7 @@ function renderApikey(main, d){
       modelCtl='<input class="inp" id="akModel-'+a.name+'" value="'+esc(curModel)+'" placeholder="模型 id，如 deepseek-flash">';
     }
     html+='<div class="card" style="margin-bottom:10px;padding:12px 14px" data-ak="'+esc(a.name)+'">'
-      +'<div class="card-head" style="margin-bottom:8px"><h2 style="font-size:13px">'+esc(a.name)+'</h2>'+(a.hasKey?'<span class="badge ok">已保存 '+esc(a.keyMask)+'</span>':'<span class="badge warn">未填</span>')+st+'</div>'
+      +'<div class="card-head" style="margin-bottom:8px"><h2 style="font-size:13px">'+esc(a.name)+'</h2>'+(a.hasKey?'<span class="badge ok">已保存 '+esc(a.keyMask)+'</span>':'<span class="badge warn">未填</span>')+st+'<button class="row-del" data-rm="paid" data-key="'+esc(a.name)+'" data-label="'+esc(a.name)+'" title="删除该付费槽位">删除槽位</button></div>'
       +'<div class="field"><label>baseUrl</label><input class="inp" id="akBase-'+a.name+'" value="'+esc(dirty.baseUrl!==undefined?dirty.baseUrl:a.baseUrl)+'" placeholder="https://api.deepseek.com/anthropic"></div>'
       +'<div class="field"><label>apiKey</label><input class="inp" id="akKey-'+a.name+'" type="password" value="'+esc(dirty.apiKey!==undefined?dirty.apiKey:'')+'" placeholder="'+(a.hasKey?'已保存，留空不修改：'+a.keyMask:'sk-…')+'"></div>'
       +'<div class="field"><label>model</label><span id="akModelWrap-'+a.name+'" style="flex:1;display:flex;min-width:0">'+modelCtl+'</span></div>'
@@ -593,13 +624,18 @@ function renderSelfcheck(d){
   const badge=!latest ? '<span class="badge warn">未自检</span>'
     : (doneToday ? (healthy?'<span class="badge ok">今日正常</span>':'<span class="badge bad">今日有异常</span>')
                  : '<span class="badge warn">今日未跑'+(sc.due?' · 待补跑':'')+'</span>');
+  // 结论 badge（verdict.headline）：ready/degraded/down/unknown
+  const vd=latest&&latest.verdict||null;
+  const vdCls=vd?({ready:'ok',degraded:'warn',down:'bad',unknown:'warn'}[vd.level]||'warn'):'warn';
+  const vdHtml=vd?'<div class="row" style="border-top:0;padding-top:0"><span class="grow"><b>结论</b> '+(vd.usableNow?'可用':'不可用')+' <span class="muted">'+esc(vd.headline||'')+'</span></span><span class="badge '+vdCls+'">'+esc(String(vd.level||'').toUpperCase())+'</span></div>':'';
   let rows='';
   if (latest && Array.isArray(latest.checks)) {
     latest.checks.forEach(c=>{
       const st=c.status||'ok';
       const cls=st==='ok'?'ok':(st==='fail'?'bad':'warn');
       const txt=st==='ok'?'正常':st==='fail'?'失败':st==='warn'?'注意':'跳过';
-      rows+='<div class="row"><span class="grow">'+esc(c.label||c.id||'')+'</span><span class="val muted">'+esc(c.detail||'')+'</span><span class="badge '+cls+'">'+txt+'</span></div>';
+      const sev=c.severity&&c.severity!=='info'?(' <span class="muted">['+esc(c.severity)+']</span>'):'';
+      rows+='<div class="row"><span class="grow">'+esc(c.label||c.id||'')+sev+'</span><span class="val muted">'+esc(c.detail||'')+'</span><span class="badge '+cls+'">'+txt+'</span></div>';
     });
   } else if (latest) {
     rows='<div class="muted">旧版自检结果（无逐项明细），下次自检后显示完整项目</div>';
@@ -607,7 +643,8 @@ function renderSelfcheck(d){
     rows='<div class="muted">还没有自检记录</div>';
   }
   const s=latest&&latest.summary||null;
-  const sum=s?(' · 正常 '+(s.ok||0)+' · 注意 '+(s.warn||0)+' · 失败 '+(s.fail||0)+' · 跳过 '+(s.skip||0)):'';
+  const sum=s?(' · 正常 '+(s.ok||0)+' · 注意 '+(s.warn||0)+' · 失败 '+(s.fail||0)+' · 跳过 '+(s.skip||0)
+    +((s.blocker||s.major||s.minor)?(' · blocker '+(s.blocker||0)+' · major '+(s.major||0)+' · minor '+(s.minor||0)):'')):'';
   const repNames={'reset-cooldown':'清除过期冷却','clear-exhausted':'清除误标耗尽','run-checkin':'重跑签到','refresh-tokens':'刷新临期 token','restart-downstream':'拉起本机下游'};
   const reps=latest&&Array.isArray(latest.repairs)?latest.repairs:[];
   let repHtml='';
@@ -617,16 +654,97 @@ function renderSelfcheck(d){
       +reps.map(r=>'<div class="row"><span class="grow">'+esc(repNames[r.action]||r.action||'自修')+' <span class="muted">'+esc(r.id||'')+'</span></span><span class="val muted">'+esc(r.detail||'')+'</span><span class="badge '+(r.ok?'ok':'warn')+'">'+(r.ok?'已修复':'未修复')+'</span></div>').join('')
       +'</div>';
   }
+  // AI 自修区（独立盒子 + dataset.sig 幂等，避免 3s 轮询抹掉确认态）
+  const repairHtml='<div id="repairBox" style="margin-top:12px"></div>';
   const html='<div class="card-head">'+ICON.checkin+'<h2>每日自检</h2>'+badge+'</div>'
-    +'<div class="muted" style="margin-bottom:8px">每天北京时间 08:30 后自动全量体检一次（配置 / 路由 / 下游 / 账号 / 上游探活），发现问题会自动尝试自修（清过期冷却 / 清误标耗尽 / 重跑签到 / 刷新临期 token / 拉起本机下游），错过时刻会补跑'
+    +'<div class="muted" style="margin-bottom:8px">每天北京时间 08:30 后自动全量体检一次（配置 / 路由 / 下游 / 主机 / 账号 / 上游探活 / 端到端），发现问题会自动尝试自修（清过期冷却 / 清误标耗尽 / 重跑签到 / 刷新临期 token / 拉起本机下游），残留 major/blocker 故障会交给池内 LLM 诊断（状态类自动、配置类需批准），错过时刻会补跑'
     +(latest&&latest.at?' · 上次 '+esc(String(latest.at).replace('T',' ').slice(0,16)):'')+sum+'</div>'
+    +vdHtml
     +'<div>'+rows+'</div>'
     +repHtml
+    +repairHtml
     +'<div style="margin-top:12px"><button class="btn primary" id="scBtn">立即自检</button></div>';
   if (el.dataset.state !== html) {
     el.innerHTML=html; el.dataset.state=html;
     const b=document.getElementById('scBtn');
     if (b) b.onclick=async()=>{ b.disabled=true; b.textContent='自检中…'; try{ await post('/admin/selfcheck',{}); }catch(e){} load(); };
+  }
+  renderRepairBox(sc);
+}
+
+// AI 自修区：待批准提议 / 已应用（回滚）/ 最近一次诊断状态
+window._repairConfirming=window._repairConfirming||null;
+window._repairBusy=window._repairBusy||{};
+function renderRepairBox(sc){
+  const box=document.getElementById('repairBox'); if(!box) return;
+  const rp=sc&&sc.repair||null;
+  const latest=sc&&sc.latest||null;
+  const lastRepair=latest&&latest.repair||null;
+  const pending=(rp&&rp.pending)||[];
+  const applied=(rp&&rp.applied)||[];
+  const failed=(rp&&rp.failed)||[];
+  const quota=(rp&&rp.quota)||null;
+  const confirming=window._repairConfirming;
+  const sig=JSON.stringify({pending:pending.map(p=>p.id+p.status+p.kind),applied:applied.map(p=>p.id+p.kind),failed:failed.map(p=>p.id+p.result),q:quota,conf:confirming,busy:Object.keys(window._repairBusy),last:lastRepair&&(lastRepair.status+(lastRepair.fingerprint||''))});
+  if (box.dataset.sig===sig) return; // 幂等：不变则不重建，按钮状态不会被轮询抹掉
+  box.dataset.sig=sig;
+  const stNames={diagnosed:'已诊断',not_needed:'无需诊断',skipped:'已跳过',parse_failed:'模型回复无法解析',unavailable:'AI 不可用',error:'出错',disabled:'已关闭（config.selfcheck.repair.enabled=false）'};
+  let lastHtml='';
+  if (lastRepair) {
+    const auto=lastRepair.autoActions||[];
+    const reasonTxt=lastRepair.reason?(' · '+esc(String(lastRepair.reason).slice(0,lastRepair.status==='parse_failed'?80:160))+(String(lastRepair.reason).length>160?'…':'')):'';
+    lastHtml='<div class="muted" style="margin-bottom:6px">最近诊断：'+esc(stNames[lastRepair.status]||lastRepair.status||'')+reasonTxt
+      +(auto.length?(' · 自动动作 '+auto.filter(a=>a.ok).length+'/'+auto.length+' 成功'):'')
+      +(lastRepair.needsHuman?' · 需人工处理（白名单里没有能直接修这类故障的动作）':'')+'</div>';
+  }
+  let quotaHtml='';
+  if (quota) quotaHtml='<span class="muted">今日诊断 '+fmt(quota.diagnoses)+'/'+fmt(quota.max)+' · 配置批准 '+fmt(quota.configApproved)+'/'+fmt(quota.maxConfigApproved)+'</span>';
+  let pendHtml='';
+  if (pending.length) {
+    const isState = p => (p.kind || 'config') === 'state';
+    const what = isState(p) ? '状态动作（点了就执行）' : '配置提议（写入 config.json）';
+    pendHtml='<div style="margin-top:6px"><div class="muted">待确认 '+'('+pending.length+')'+'</div>'
+      +pending.map(p=>{
+        const act=esc(JSON.stringify(p.action));
+        const conf=p.confidence!=null?(' · 置信度 '+Number(p.confidence).toFixed(2)):'';
+        const isConf=confirming===p.id;
+        const btn=isConf
+          ? '<button class="btn danger" data-rp-act="confirm" data-rp-id="'+esc(p.id)+'">'+(isState(p)?'确认执行该动作':'确认写入 config.json')+'</button> <button class="btn" data-rp-act="cancel" data-rp-id="'+esc(p.id)+'">取消</button>'
+          : '<button class="btn primary" data-rp-act="approve" data-rp-id="'+esc(p.id)+'">'+(isState(p)?'执行':'批准')+'</button> <button class="btn" data-rp-act="reject" data-rp-id="'+esc(p.id)+'">'+(isState(p)?'放弃':'拒绝')+'</button>';
+        return '<div class="row"><span class="grow"><span class="mono">'+act+'</span> <span class="muted">'+esc(p.rationale||'')+conf+'</span></span><span class="val" style="display:flex;gap:6px">'+btn+'</span></div>';
+      }).join('')
+      +'</div>';
+  }
+  let appHtml='';
+  if (applied.length) {
+    appHtml='<div style="margin-top:6px"><div class="muted">已应用</div>'
+      +applied.map(p=>'<div class="row"><span class="grow"><span class="mono">'+esc((p.kind==='state'?'[状态] ':'')+JSON.stringify(p.action))+'</span> <span class="muted">'+esc(String(p.appliedAt||'').replace('T',' ').slice(0,16))+'</span></span><span class="val">'+((p.kind||'config')==='state'?'':'<button class="btn" data-rp-act="rollback" data-rp-id="'+esc(p.id)+'">回滚</button>')+'</span></div>').join('')
+      +'</div>';
+  }
+  if (failed.length) {
+    appHtml+='<div style="margin-top:6px"><div class="muted">已确认但执行失败</div>'
+      +failed.map(p=>'<div class="row"><span class="grow"><span class="mono">'+esc((p.kind==='state'?'[状态] ':'')+JSON.stringify(p.action))+'</span> <span class="muted">'+esc(String(p.result||'').slice(0,160))+'</span></span></div>').join('')
+      +'</div>';
+  }
+  box.innerHTML=(lastHtml||quotaHtml)
+    ? ('<div class="card-head" style="margin-bottom:6px"><h2 style="font-size:13px">AI 自修</h2>'+quotaHtml+'</div>'+lastHtml+pendHtml+appHtml)
+    : '';
+  if (!box.dataset.bound) {
+    box.dataset.bound='1';
+    box.addEventListener('click', async (e)=>{
+      const t=e.target.closest('[data-rp-act]'); if(!t) return;
+      const act=t.dataset.rpAct; const id=t.dataset.rpId;
+      if (act==='approve') { window._repairConfirming=id; renderRepairBox(window._lastUiData&&window._lastUiData.selfcheck?window._lastUiData.selfcheck:{latest:null,repair:null}); return; }
+      if (act==='cancel') { window._repairConfirming=null; renderRepairBox(window._lastUiData&&window._lastUiData.selfcheck?window._lastUiData.selfcheck:{latest:null,repair:null}); return; }
+      if (window._repairBusy[id]) return;
+      window._repairBusy[id]=1; t.disabled=true;
+      try {
+        if (act==='confirm' || act==='reject') await post('/admin/repair/decide',{id, decision: act==='confirm'?'approve':'reject'});
+        else if (act==='rollback') await post('/admin/repair/rollback',{id});
+      } catch(e){}
+      window._repairConfirming=null; delete window._repairBusy[id];
+      load();
+    });
   }
 }
 
@@ -707,12 +825,34 @@ function renderOverview(d){
 
 /* ======================= 添加账号 / 账号管理（弹窗） ======================= */
 const ACCT_SOURCES=[
-  {id:'minimax',label:'MiniMax',desc:'设备码授权'},
-  {id:'loomy',label:'Loomy',desc:'短信 / 微信扫码'},
-  {id:'doubao',label:'豆包',desc:'App 扫码'},
-  {id:'workbuddy',label:'WorkBuddy',desc:'OAuth 授权'},
-  {id:'ginka',label:'GINKA free',desc:'API Key'},
-  {id:'paid',label:'付费兜底',desc:'baseUrl + Key'}
+  {id:'minimax',label:'MiniMax',desc:'设备码授权',links:[
+    {t:'官网',url:'https://code.minimax.cn/'},
+    {t:'账号页',url:'https://account.minimax.cn/'},
+    {t:'控制台',url:'https://agent.minimax.cn/'}
+  ]},
+  {id:'loomy',label:'Loomy',desc:'短信 / 微信扫码',links:[
+    {t:'Loomy 官网',url:'https://loomy.xunfei.cn/'},
+    {t:'登录页',url:'https://loomy.xunfei.cn/login'},
+    {t:'控制台',url:'https://loomy.xunfei.cn/workspace'}
+  ]},
+  {id:'doubao',label:'豆包',desc:'App 扫码',links:[
+    {t:'豆包官网',url:'https://www.doubao.com/'},
+    {t:'账号页',url:'https://accounts.doubao.com/'},
+    {t:'订阅管理',url:'https://www.doubao.com/alice/commerce/sale/subscription/overview/'}
+  ]},
+  {id:'workbuddy',label:'WorkBuddy',desc:'OAuth 授权',links:[
+    {t:'CodeBuddy 官网',url:'https://www.codebuddy.cn/'},
+    {t:'国际站',url:'https://www.codebuddy.ai/'},
+    {t:'额度管理',url:'https://www.codebuddy.cn/v2/billing/meter/'}
+  ]},
+  {id:'ginka',label:'GINKA free',desc:'API Key',links:[
+    {t:'GINKA API',url:'https://api.ginka.cloud/'}
+  ]},
+  {id:'paid',label:'付费兜底',desc:'baseUrl + Key',links:[
+    {t:'DeepSeek',url:'https://platform.deepseek.com/'},
+    {t:'OpenRouter',url:'https://openrouter.ai/'},
+    {t:'Anthropic',url:'https://console.anthropic.com/'}
+  ]}
 ];
 let acctSrc='minimax';
 let acctData=null;
@@ -750,8 +890,16 @@ function acctRender(){
     tabs.querySelectorAll('.src-tab').forEach(b=>{ b.onclick=()=>{ acctStopPoll(); acctSrc=b.dataset.src; acctRender(); }; });
   }
   const pane=document.getElementById('acctSrcPane');
-  if(pane){ pane.innerHTML=acctPaneHtml(); acctBindPane(); }
+  if(pane){ pane.innerHTML=acctPaneHtml()+acctLinksHtml(); acctBindPane(); }
   acctRenderExisting();
+}
+/** 当前源的官方入口链接（各家官网 / 登录页 / 控制台），新标签打开 */
+function acctLinksHtml(){
+  const s=ACCT_SOURCES.find(x=>x.id===acctSrc);
+  if(!s||!s.links||!s.links.length) return '';
+  return '<div class="acct-links"><span class="muted">相关链接</span>'
+    +s.links.map(l=>'<a class="acct-link" href="'+esc(l.url)+'" target="_blank" rel="noopener noreferrer">'+esc(l.t)+' ↗</a>').join('')
+    +'</div>';
 }
 function acctPaneHtml(){
   const st='<div class="acct-status" id="acctStatus"></div>';
@@ -782,7 +930,8 @@ function acctPaneHtml(){
     return '<div class="muted">GINKA free 只有一个 API Key（config.json 的 providers.ginka_free.apiKey），保存即生效。</div>'
       +'<div class="field"><label>当前</label><span class="mono muted">'+(gk.hasKey?esc(gk.keyMask):'未配置')+'</span></div>'
       +'<div class="field"><label>API Key</label><input class="inp" id="gkKey" type="password" placeholder="sk-..." autocomplete="off"></div>'
-      +'<div class="acct-actions"><button class="btn primary" id="gkSave">保存</button></div>'+st;
+      +'<div class="acct-actions"><button class="btn primary" id="gkSave">保存</button>'
+      +(gk.hasKey?'<button class="btn danger" id="gkClear">清除 Key</button>':'')+'</div>'+st;
   }
   // paid
   const paidList=(acctData&&acctData.paid)||[];
@@ -793,20 +942,24 @@ function acctPaneHtml(){
     +'<div class="field"><label>baseUrl</label><input class="inp" id="pdBase" placeholder="https://api.deepseek.com/anthropic" autocomplete="off"></div>'
     +'<div class="field"><label>apiKey</label><input class="inp" id="pdKey" type="password" placeholder="sk-...（编辑已有槽时留空表示不改）" autocomplete="off"></div>'
     +'<div class="field"><label>model</label><input class="inp" id="pdModel" placeholder="deepseek-chat" autocomplete="off"></div>'
-    +'<div class="acct-actions"><button class="btn primary" id="pdSave">保存</button></div>'+st;
+    +'<div class="acct-actions"><button class="btn primary" id="pdSave">保存</button>'
+    +'<button class="btn danger" id="pdDelete">删除该槽位</button></div>'+st;
 }
 function fillPaidInputs(name){
   const set=(id,v)=>{ const el=document.getElementById(id); if(el) el.value=v||''; };
   const slots=(acctData&&acctData.paid)||[];
   const hit=slots.find(p=>p.name===name);
   const nameEl=document.getElementById('pdName');
+  const delBtn=document.getElementById('pdDelete');
   if(name==='__new'){
     set('pdName',''); set('pdBase',''); set('pdKey',''); set('pdModel','');
     if(nameEl){ nameEl.disabled=false; nameEl.placeholder='留空自动命名 apikey_N'; }
+    if(delBtn) delBtn.disabled=true;
     return;
   }
   if(!hit) return;
   if(nameEl){ nameEl.value=hit.name; nameEl.disabled=true; }
+  if(delBtn) delBtn.disabled=false;
   set('pdBase', hit.baseUrl); set('pdModel', hit.model); set('pdKey','');
   const keyEl=document.getElementById('pdKey'); if(keyEl) keyEl.placeholder=hit.hasKey?('已保存 '+hit.keyMask+'，留空表示不改'):'sk-...';
 }
@@ -817,7 +970,9 @@ function acctBindPane(){
   on('dbStart', dbStart);
   on('wbStart', wbStart);
   on('gkSave', gkSave);
+  on('gkClear', gkClear);
   on('pdSave', paidSave);
+  on('pdDelete', pdDelete);
   const pick=document.getElementById('pdPick');
   if(pick) pick.onchange=()=>fillPaidInputs(pick.value);
   if(pick) fillPaidInputs(pick.value);
@@ -848,18 +1003,6 @@ function acctRenderExisting(){
     return;
   }
   el.innerHTML='<div class="acct-list"><h3>已有账号（'+rows.length+'）</h3>'+(errText?'<div class="muted">'+esc(errText)+'</div>':'')+(rows.length?rows.join(''):(errText?'':'<div class="muted">还没有账号</div>'))+'</div>';
-  el.onclick=(e)=>{
-    const b=e.target.closest('[data-rm]'); if(!b) return;
-    acctRemove(b.dataset.rm, b.dataset.key, b.dataset.label||'');
-  };
-}
-async function acctRemove(provider, key, label){
-  if(!window.confirm('确定移除 '+(label||key)+' 这个账号？')) return;
-  acctStatus('正在移除…');
-  const r=await post('/admin/account/remove',{provider,key});
-  if(!r.ok){ acctStatus(r.error||'移除失败','bad'); return; }
-  acctStatus('已移除 '+(label||key),'ok');
-  acctRefresh(); load();
 }
 
 /* ---------- MiniMax ---------- */
@@ -1008,6 +1151,25 @@ async function gkSave(){
   if(inp) inp.value='';
   acctStatus('已保存 GINKA free Key（'+r.keyMask+'）','ok');
   acctRefresh(); load();
+}
+async function gkClear(){
+  if(!window.confirm('确定清除 GINKA free 的 API Key？清除后该源会被跳过。')) return;
+  acctStatus('正在清除…');
+  const r=await post('/admin/account/ginka/clear',{});
+  if(!r.ok){ acctStatus(r.error||'清除失败','bad'); return; }
+  acctStatus('已清除 GINKA free Key','ok');
+  acctRefresh(); load();
+}
+async function pdDelete(){
+  const sel=document.getElementById('pdPick');
+  const name=((sel&&sel.value)||'').trim();
+  if(!name||name==='__new'){ acctStatus('先在「槽位」里选一个已有槽位','bad'); return; }
+  if(!window.confirm('确定删除付费兜底槽 '+name+'？它会同时从路由链路里移除。')) return;
+  acctStatus('正在删除…');
+  const r=await post('/admin/account/remove',{provider:'paid',key:name});
+  if(!r.ok){ acctStatus(r.error||'删除失败','bad'); return; }
+  acctStatus('已删除槽位 '+name,'ok');
+  acctRefresh(); acctRender(); load();
 }
 async function paidSave(){
   const name=((document.getElementById('pdName')||{}).value||'').trim();
