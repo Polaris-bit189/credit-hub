@@ -35,6 +35,8 @@ doubao-proxy/.codebuddy/
 doubao-auth-*.json
 .doubao-vault.key
 doubao-proxy/.doubao-vault.key
+doubao-proxy/response-replay.key
+response-replay.key
 
 # SDD 工作区快照（本地过程文件，不入库）
 .superpowers/

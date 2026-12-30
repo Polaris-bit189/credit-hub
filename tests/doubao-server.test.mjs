@@ -218,3 +218,73 @@ test('POST /v1/responses 图片输入块 → 400 提示图片输入尚未支持'
   const j = await r.json();
   assert.match(j.error.message, /图片输入尚未支持/);
 });
+
+test('GET /v1/responses/{id} 未知 id → 404 response_not_found；无 key → 401', async () => {
+  const r401 = await fetch(`http://127.0.0.1:${PORT}/v1/responses/resp_missing`);
+  assert.equal(r401.status, 401);
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/responses/resp_missing`, { headers: { 'x-api-key': 'doubao-local-key' } });
+  assert.equal(r.status, 404);
+  const j = await r.json();
+  assert.equal(j.error.type, 'invalid_request_error');
+  assert.equal(j.error.code, 'response_not_found');
+});
+
+test('DELETE /v1/responses/{id} 与 GET input_items 未知 id → 404', async () => {
+  const rDel = await fetch(`http://127.0.0.1:${PORT}/v1/responses/resp_missing`, { method: 'DELETE', headers: { 'x-api-key': 'doubao-local-key' } });
+  assert.equal(rDel.status, 404);
+  assert.equal((await rDel.json()).error.code, 'response_not_found');
+  const rItems = await fetch(`http://127.0.0.1:${PORT}/v1/responses/resp_missing/input_items`, { headers: { 'x-api-key': 'doubao-local-key' } });
+  assert.equal(rItems.status, 404);
+  assert.equal((await rItems.json()).error.code, 'response_not_found');
+});
+
+test('POST /v1/responses previous_response_id 不存在 → 400 previous_response_not_found', async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/responses`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'x', input: 'hi', previous_response_id: 'resp_missing' }),
+  });
+  assert.equal(r.status, 400);
+  const j = await r.json();
+  assert.equal(j.error.code, 'previous_response_not_found');
+  assert.equal(j.error.param, 'previous_response_id');
+});
+
+test('POST /v1/responses include reasoning.encrypted_content 接受并走通道（隔离下 502）；非法 include → 400', async () => {
+  const rOk = await fetch(`http://127.0.0.1:${PORT}/v1/responses`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'x', input: 'hi', store: false, include: ['reasoning.encrypted_content'] }),
+  });
+  assert.equal(rOk.status, 502);
+  assert.equal((await rOk.json()).error.code, 'upstream_error');
+  const rBad = await fetch(`http://127.0.0.1:${PORT}/v1/responses`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'x', input: 'hi', include: ['nope'] }),
+  });
+  assert.equal(rBad.status, 400);
+  const j = await rBad.json();
+  assert.equal(j.error.code, 'unsupported_parameter');
+  assert.equal(j.error.param, 'include');
+});
+
+test('POST /v1/responses/compact 未知字段/坏 compaction → 400；合法请求隔离下 → 502 OpenAI 形状', async () => {
+  const rField = await fetch(`http://127.0.0.1:${PORT}/v1/responses/compact`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'x', input: 'hi', bogus: true }),
+  });
+  assert.equal(rField.status, 400);
+  assert.equal((await rField.json()).error.code, 'unsupported_parameter');
+  const rBadToken = await fetch(`http://127.0.0.1:${PORT}/v1/responses/compact`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'x', input: [{ type: 'compaction', encrypted_content: 'bad' }] }),
+  });
+  assert.equal(rBadToken.status, 400);
+  assert.equal((await rBadToken.json()).error.code, 'invalid_compaction');
+  const rOk = await fetch(`http://127.0.0.1:${PORT}/v1/responses/compact`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'x', input: 'hi' }),
+  });
+  assert.equal(rOk.status, 502);
+  const j = await rOk.json();
+  assert.equal(j.error.type, 'server_error');
+  assert.equal(j.error.code, 'upstream_error');
+});

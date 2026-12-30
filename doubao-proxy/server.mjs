@@ -32,8 +32,9 @@ import { createSlotLimiter } from './limits.mjs';
 import { mergeCatalog, modelListPayload } from './catalog.mjs';
 import { decodeAnthropicRequest, createAnthropicSink } from './core/request.mjs';
 import { decodeOpenAIChatRequest, createOpenAIChatSink, openaiErrorBody } from './core/openai-chat.mjs';
-import { createResponseStore, responseOwner } from './responses-store.mjs';
-import { decodeResponsesRequest, createResponsesSink, canonicalAssistantFromOutput } from './core/responses.mjs';
+import { createResponseStore, responseOwner, ResponseStoreError } from './responses-store.mjs';
+import { decodeResponsesRequest, validateResponsesRequest, createResponsesSink, canonicalAssistantFromOutput, responsesUsage } from './core/responses.mjs';
+import { createMemoryResponse, createCaptureSink } from './core/capture.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = process.env.DOUBAO_PROXY_CONFIG || path.join(__dirname, 'doubao-config.json');
@@ -46,7 +47,7 @@ function loadCfg() {
 const cfg = loadCfg();
 const usageLog = createUsageLog({ dataDir: DATA_DIR });
 const limiter = createSlotLimiter({ config: cfg.limits });
-const responseStore = createResponseStore({});
+const responseStore = createResponseStore({ dataDir: DATA_DIR });
 const apiOwner = responseOwner(cfg.apiKey || '');
 const SLOT_COUNT = Math.max(1, Number(cfg.slots) || 2);
 initProfiles(SLOT_COUNT); // 建 cli-profiles/slot-*/ 目录（ACP 多账号用）
@@ -426,9 +427,29 @@ async function handleResponses(req, res) {
   if (!authOk(req)) return json(res, 401, openaiErrorBody({ message: 'invalid doubao api key', type: 'authentication_error', code: 'invalid_api_key' }));
   let payload;
   try { payload = JSON.parse((await readBody(req)).toString('utf8')); } catch { return json(res, 400, openaiErrorBody({ message: 'invalid json', type: 'invalid_request_error', code: 'invalid_json' })); }
-  let canonical;
-  try { canonical = decodeResponsesRequest(payload); }
+  try { validateResponsesRequest(payload); }
   catch (e) {
+    if (e instanceof RequestValidationError) return json(res, 400, openaiErrorBody({ message: e.message, type: 'invalid_request_error', param: e.param || null, code: e.code }));
+    throw e;
+  }
+  let previousMessages = [];
+  if (payload.previous_response_id !== undefined) {
+    try {
+      previousMessages = responseStore.get(apiOwner, payload.previous_response_id).history || [];
+    } catch (e) {
+      if (e instanceof ResponseStoreError) {
+        return json(res, 400, openaiErrorBody({ message: `previous_response_id 不存在或已过期: ${payload.previous_response_id}`, type: 'invalid_request_error', param: 'previous_response_id', code: 'previous_response_not_found' }));
+      }
+      throw e;
+    }
+  }
+  let canonical;
+  try {
+    canonical = decodeResponsesRequest(payload, {
+      previousMessages,
+      decodeReplay: (item) => responseStore.decode(apiOwner, payload.model, item),
+    });
+  } catch (e) {
     if (e instanceof RequestValidationError) return json(res, 400, openaiErrorBody({ message: e.message, type: 'invalid_request_error', param: e.param || null, code: e.code }));
     throw e;
   }
@@ -436,14 +457,120 @@ async function handleResponses(req, res) {
   const sink = createResponsesSink(res, {
     request: canonical,
     onFinish: (response) => {
-      if (!shouldStore) return response;
-      const assistant = canonicalAssistantFromOutput(response.output || []);
-      responseStore.put(apiOwner, response, { history: [...canonical.messages, assistant], inputItems: canonical.inputItems || [] });
-      return response;
+      let out = response;
+      if (canonical.includeEncryptedReasoning) out = responseStore.sealReasoning(apiOwner, out);
+      if (shouldStore) {
+        const assistant = canonicalAssistantFromOutput(out.output || []);
+        responseStore.put(apiOwner, out, { history: [...canonical.messages, assistant], inputItems: canonical.inputItems || [] });
+      }
+      return out;
     },
   });
   const metrics = newMetrics();
   return await handleProtocol(req, res, { payload: canonical, sink, metrics, recordModel: payload.model });
+}
+
+const COMPACT_INSTRUCTION = '请把以上对话压缩成简洁的中文摘要，保留关键事实、决定、文件路径、命令与未完成的待办；只输出摘要正文。';
+
+function responsesStoreError(res, e) {
+  if (e instanceof ResponseStoreError) {
+    return json(res, e.status || 404, openaiErrorBody({ message: e.message, type: 'invalid_request_error', code: e.code }));
+  }
+  throw e;
+}
+
+async function handleResponsesResource(req, res, url) {
+  if (!authOk(req)) return json(res, 401, openaiErrorBody({ message: 'invalid doubao api key', type: 'authentication_error', code: 'invalid_api_key' }));
+  const parts = url.pathname.split('/').filter(Boolean); // ['v1','responses',id] 或 [...,'input_items']
+  if (parts.length < 3) return json(res, 404, openaiErrorBody({ message: 'not found', type: 'invalid_request_error', code: 'not_found' }));
+  const id = decodeURIComponent(parts[2]);
+  if (parts.length === 4 && parts[3] === 'input_items' && req.method === 'GET') {
+    try {
+      const rec = responseStore.get(apiOwner, id);
+      const data = rec.inputItems || [];
+      return json(res, 200, { object: 'list', data, has_more: false, first_id: data[0]?.id ?? null, last_id: data[data.length - 1]?.id ?? null });
+    } catch (e) { return responsesStoreError(res, e); }
+  }
+  if (parts.length !== 3) return json(res, 404, openaiErrorBody({ message: 'not found', type: 'invalid_request_error', code: 'not_found' }));
+  if (req.method === 'GET') {
+    try { return json(res, 200, responseStore.get(apiOwner, id).response); }
+    catch (e) { return responsesStoreError(res, e); }
+  }
+  if (req.method === 'DELETE') {
+    try { responseStore.delete(apiOwner, id); return json(res, 200, { id, object: 'response.deleted', deleted: true }); }
+    catch (e) { return responsesStoreError(res, e); }
+  }
+  return json(res, 404, openaiErrorBody({ message: 'not found', type: 'invalid_request_error', code: 'not_found' }));
+}
+
+async function handleResponsesCompact(req, res) {
+  if (!authOk(req)) return json(res, 401, openaiErrorBody({ message: 'invalid doubao api key', type: 'authentication_error', code: 'invalid_api_key' }));
+  let payload;
+  try { payload = JSON.parse((await readBody(req)).toString('utf8')); } catch { return json(res, 400, openaiErrorBody({ message: 'invalid json', type: 'invalid_request_error', code: 'invalid_json' })); }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return json(res, 400, openaiErrorBody({ message: '请求体必须是 JSON 对象', type: 'invalid_request_error' }));
+  for (const key of Object.keys(payload)) {
+    if (!['model', 'input', 'instructions', 'previous_response_id'].includes(key)) {
+      return json(res, 400, openaiErrorBody({ message: `不支持的参数: ${key}`, type: 'invalid_request_error', param: key, code: 'unsupported_parameter' }));
+    }
+  }
+  const compactBody = { model: payload.model, input: payload.input, store: false };
+  if (payload.instructions !== undefined) compactBody.instructions = payload.instructions;
+  if (payload.previous_response_id !== undefined) compactBody.previous_response_id = payload.previous_response_id;
+  try { validateResponsesRequest(compactBody); }
+  catch (e) {
+    if (e instanceof RequestValidationError) return json(res, 400, openaiErrorBody({ message: e.message, type: 'invalid_request_error', param: e.param || null, code: e.code }));
+    throw e;
+  }
+  let previousMessages = [];
+  if (payload.previous_response_id !== undefined) {
+    try { previousMessages = responseStore.get(apiOwner, payload.previous_response_id).history || []; }
+    catch (e) {
+      if (e instanceof ResponseStoreError) return json(res, 400, openaiErrorBody({ message: `previous_response_id 不存在或已过期: ${payload.previous_response_id}`, type: 'invalid_request_error', param: 'previous_response_id', code: 'previous_response_not_found' }));
+      throw e;
+    }
+  }
+  let base;
+  try {
+    base = decodeResponsesRequest(compactBody, {
+      previousMessages,
+      decodeReplay: (item) => responseStore.decode(apiOwner, payload.model, item),
+    });
+  } catch (e) {
+    if (e instanceof RequestValidationError) return json(res, 400, openaiErrorBody({ message: e.message, type: 'invalid_request_error', param: e.param || null, code: e.code }));
+    throw e;
+  }
+  const summaryPayload = {
+    ...base,
+    messages: [...base.messages, { role: 'user', content: [{ type: 'text', text: COMPACT_INSTRUCTION }] }],
+    tools: [],
+    stream: false,
+  };
+  delete summaryPayload.__raw;
+  const memRes = createMemoryResponse();
+  const capture = createCaptureSink();
+  const metrics = newMetrics();
+  try { await dispatchMessages({ headers: {} }, memRes, summaryPayload, metrics, capture); }
+  catch (e) { console.error(`[doubao-proxy] compact 摘要失败: ${String(e?.message || e).slice(0, 200)}`); }
+  const result = capture.result;
+  if (!result || !result.ok) {
+    const info = result?.error || {};
+    return json(res, result?.status || 502, openaiErrorBody({ message: info.message || 'compact 摘要失败', type: info.type || 'upstream_error', code: info.code || 'upstream_error' }));
+  }
+  const summaryText = (result.blocks || []).filter((b) => b.type === 'text').map((b) => b.text || '').join('');
+  if (!summaryText.trim()) return json(res, 502, openaiErrorBody({ message: 'compact 摘要为空', type: 'upstream_error', code: 'upstream_error' }));
+  const compacted = [{ role: 'user', content: [{ type: 'text', text: `[历史压缩摘要]\n${summaryText}` }] }];
+  let encrypted;
+  try { encrypted = responseStore.encode(apiOwner, base.model, compacted, { kind: 'compaction' }); }
+  catch (e) { return responsesStoreError(res, e); }
+  return json(res, 200, {
+    id: 'resp_' + crypto.randomBytes(12).toString('hex'),
+    object: 'response.compaction',
+    created_at: Math.floor(Date.now() / 1000),
+    status: 'completed',
+    model: base.model,
+    output: [{ id: 'cmp_' + crypto.randomBytes(12).toString('hex'), type: 'compaction', encrypted_content: encrypted }],
+    usage: responsesUsage(result.usage || {}),
+  });
 }
 
 /** 按 tools 与配置选择通道（原 handleMessages 的通道路由部分，逻辑不变）。 */
@@ -886,6 +1013,8 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/v1/messages' && req.method === 'POST') return await handleMessages(req, res);
     if (url.pathname === '/v1/chat/completions' && req.method === 'POST') return await handleChatCompletions(req, res);
     if (url.pathname === '/v1/responses' && req.method === 'POST') return await handleResponses(req, res);
+    if (url.pathname === '/v1/responses/compact' && req.method === 'POST') return await handleResponsesCompact(req, res);
+    if (url.pathname.startsWith('/v1/responses/')) return await handleResponsesResource(req, res, url);
     if (url.pathname === '/v1/models' && req.method === 'GET') return await handleModels(req, res);
     if (url.pathname === '/v1/messages/count_tokens' && req.method === 'POST') {
       let cp = null; try { cp = JSON.parse((await readBody(req)).toString('utf8')); } catch {}

@@ -14,7 +14,7 @@ export const RESPONSES_IGNORED_PARAMS = Object.freeze([
 ]);
 const RESPONSES_SUPPORTED = new Set([
   'model', 'input', 'instructions', 'stream', 'store', 'include', 'reasoning',
-  'max_output_tokens', 'tools', 'tool_choice', 'parallel_tool_calls',
+  'max_output_tokens', 'tools', 'tool_choice', 'parallel_tool_calls', 'previous_response_id',
 ]);
 
 function fail(message, param = '', code = 'invalid_request') {
@@ -63,6 +63,25 @@ function validateInputItem(item, at) {
     contentText(item.output, `${at}.output`);
     return;
   }
+  if (item.type === 'reasoning') {
+    if (item.encrypted_content !== undefined && (typeof item.encrypted_content !== 'string' || !item.encrypted_content)) {
+      fail(`${at}.encrypted_content 必须是非空字符串`, `${at}.encrypted_content`);
+    }
+    const hasSummary = Array.isArray(item.summary) && item.summary.length > 0;
+    const hasContent = Array.isArray(item.content) && item.content.length > 0;
+    if (!item.encrypted_content && !hasSummary && !hasContent) fail(`${at} 需要 encrypted_content 或思考文本`, at);
+    for (const part of Array.isArray(item.summary) ? item.summary : []) {
+      if (!isObject(part) || part.type !== 'summary_text' || typeof part.text !== 'string') fail(`${at}.summary 项必须是 summary_text`, `${at}.summary`);
+    }
+    for (const part of Array.isArray(item.content) ? item.content : []) {
+      if (!isObject(part) || part.type !== 'reasoning_text' || typeof part.text !== 'string') fail(`${at}.content 项必须是 reasoning_text`, `${at}.content`);
+    }
+    return;
+  }
+  if (item.type === 'compaction') {
+    if (typeof item.encrypted_content !== 'string' || !item.encrypted_content) fail(`${at}.encrypted_content 必须是非空字符串`, `${at}.encrypted_content`);
+    return;
+  }
   fail(`不支持的 input item 类型: ${String(item.type)}`, `${at}.type`, 'unsupported_parameter');
 }
 
@@ -73,6 +92,9 @@ export function validateResponsesRequest(payload) {
     fail(`不支持的参数: ${key}`, key, 'unsupported_parameter');
   }
   if (typeof payload.model !== 'string' || !payload.model) fail('model 必须是非空字符串', 'model');
+  if (payload.previous_response_id !== undefined && (typeof payload.previous_response_id !== 'string' || !payload.previous_response_id)) {
+    fail('previous_response_id 必须是非空字符串', 'previous_response_id');
+  }
   if (payload.stream !== undefined && typeof payload.stream !== 'boolean') fail('stream 必须是布尔值', 'stream');
   if (payload.store !== undefined && typeof payload.store !== 'boolean') fail('store 必须是布尔值', 'store');
   if (payload.instructions !== undefined && typeof payload.instructions !== 'string') fail('instructions 必须是字符串', 'instructions');
@@ -89,8 +111,7 @@ export function validateResponsesRequest(payload) {
     if (!Array.isArray(payload.include)) fail('include 必须是字符串数组', 'include');
     for (const entry of payload.include) {
       if (typeof entry !== 'string') fail('include 必须是字符串数组', 'include');
-      // T4-T3-ANCHOR: include entry allowlist extended in T4
-      fail(`不支持的 include: ${entry}`, 'include', 'unsupported_parameter');
+      if (entry !== 'reasoning.encrypted_content') fail(`不支持的 include: ${entry}`, 'include', 'unsupported_parameter');
     }
   }
   if (payload.reasoning !== undefined && payload.reasoning !== null) {
@@ -127,7 +148,7 @@ export function validateResponsesRequest(payload) {
   return payload;
 }
 
-export function decodeResponsesRequest(payload) {
+export function decodeResponsesRequest(payload, { previousMessages = [], decodeReplay = null } = {}) {
   validateResponsesRequest(payload);
   const systemParts = [];
   if (typeof payload.instructions === 'string' && payload.instructions) systemParts.push(payload.instructions);
@@ -151,7 +172,28 @@ export function decodeResponsesRequest(payload) {
       messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: item.call_id, content: out }] });
       continue;
     }
-    // T4-T3-ANCHOR: reasoning / compaction items are decoded here in T4
+    if (item.type === 'reasoning') {
+      if (item.encrypted_content) {
+        if (typeof decodeReplay !== 'function') fail('reasoning encrypted_content 需要回放解密能力', `input.${i}.encrypted_content`);
+        let decoded;
+        try { decoded = decodeReplay(item); }
+        catch (e) { fail(e?.message || 'invalid replay token', `input.${i}.encrypted_content`, 'invalid_replay_token'); }
+        for (const m of decoded) messages.push(m);
+      } else {
+        const text = (Array.isArray(item.content) ? item.content : []).filter((p) => p?.type === 'reasoning_text').map((p) => p.text || '').join('')
+          || (Array.isArray(item.summary) ? item.summary : []).filter((p) => p?.type === 'summary_text').map((p) => p.text || '').join('');
+        if (text) messages.push({ role: 'assistant', content: [{ type: 'thinking', thinking: text, signature: '' }] });
+      }
+      continue;
+    }
+    if (item.type === 'compaction') {
+      if (typeof decodeReplay !== 'function') fail('compaction 需要回放解密能力', `input.${i}.encrypted_content`, 'invalid_compaction');
+      let decoded;
+      try { decoded = decodeReplay(item); }
+      catch (e) { fail(e?.message || 'invalid compaction token', `input.${i}.encrypted_content`, 'invalid_compaction'); }
+      for (const m of decoded) messages.push(m);
+      continue;
+    }
   }
   const tools = (payload.tools || []).map((t) => ({
     name: t.name,
@@ -163,10 +205,11 @@ export function decodeResponsesRequest(payload) {
     protocol: PROTOCOLS.OPENAI_RESPONSES, model: payload.model, system: systemParts.join('\n\n'), messages, tools,
     stream: payload.stream === true, maxTokens: payload.max_output_tokens, effort, raw: payload,
   });
+  canonical.messages = [...previousMessages, ...messages];
   canonical.store = payload.store !== false;
   canonical.inputItems = inputItems;
-  canonical.includeEncryptedReasoning = false;
-  canonical.__previousMessages = [];
+  canonical.includeEncryptedReasoning = Array.isArray(payload.include) && payload.include.includes('reasoning.encrypted_content');
+  canonical.__previousMessages = previousMessages;
   return canonical;
 }
 
