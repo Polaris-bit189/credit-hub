@@ -175,3 +175,46 @@ test('POST /v1/chat/completions 合法请求走共享通道（隔离下 502 Open
   assert.equal(j.type, undefined);
   assert.equal(typeof j.error.message, 'string');
 });
+
+test('POST /v1/responses 无 key → 401 OpenAI 错误形状', async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/responses`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'x', input: 'hi' }),
+  });
+  assert.equal(r.status, 401);
+  const j = await r.json();
+  assert.equal(j.error.type, 'invalid_request_error');
+  assert.equal(j.error.code, 'invalid_api_key');
+});
+
+test('POST /v1/responses 未知字段 → 400 且 param 指出字段', async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/responses`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'x', input: 'hi', background: true }),
+  });
+  assert.equal(r.status, 400);
+  const j = await r.json();
+  assert.equal(j.error.code, 'unsupported_parameter');
+  assert.equal(j.error.param, 'background');
+});
+
+test('POST /v1/responses 合法请求隔离下 → 502 OpenAI 错误形状', async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/responses`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'x', input: 'hi', store: false }),
+  });
+  assert.equal(r.status, 502);
+  const j = await r.json();
+  assert.equal(j.error.type, 'server_error');
+  assert.equal(j.error.code, 'upstream_error');
+});
+
+test('POST /v1/responses 图片输入块 → 400 提示图片输入尚未支持', async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/responses`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'x', input: [{ role: 'user', content: [{ type: 'input_image', image_url: 'https://example.com/a.png' }] }] }),
+  });
+  assert.equal(r.status, 400);
+  const j = await r.json();
+  assert.match(j.error.message, /图片输入尚未支持/);
+});

@@ -32,6 +32,8 @@ import { createSlotLimiter } from './limits.mjs';
 import { mergeCatalog, modelListPayload } from './catalog.mjs';
 import { decodeAnthropicRequest, createAnthropicSink } from './core/request.mjs';
 import { decodeOpenAIChatRequest, createOpenAIChatSink, openaiErrorBody } from './core/openai-chat.mjs';
+import { createResponseStore, responseOwner } from './responses-store.mjs';
+import { decodeResponsesRequest, createResponsesSink, canonicalAssistantFromOutput } from './core/responses.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = process.env.DOUBAO_PROXY_CONFIG || path.join(__dirname, 'doubao-config.json');
@@ -44,6 +46,8 @@ function loadCfg() {
 const cfg = loadCfg();
 const usageLog = createUsageLog({ dataDir: DATA_DIR });
 const limiter = createSlotLimiter({ config: cfg.limits });
+const responseStore = createResponseStore({});
+const apiOwner = responseOwner(cfg.apiKey || '');
 const SLOT_COUNT = Math.max(1, Number(cfg.slots) || 2);
 initProfiles(SLOT_COUNT); // 建 cli-profiles/slot-*/ 目录（ACP 多账号用）
 const slots = []; // index 1..SLOT_COUNT
@@ -414,6 +418,30 @@ async function handleChatCompletions(req, res) {
     throw e;
   }
   const sink = createOpenAIChatSink(res, { request: canonical, includeUsage: payload.stream_options?.include_usage === true });
+  const metrics = newMetrics();
+  return await handleProtocol(req, res, { payload: canonical, sink, metrics, recordModel: payload.model });
+}
+
+async function handleResponses(req, res) {
+  if (!authOk(req)) return json(res, 401, openaiErrorBody({ message: 'invalid doubao api key', type: 'authentication_error', code: 'invalid_api_key' }));
+  let payload;
+  try { payload = JSON.parse((await readBody(req)).toString('utf8')); } catch { return json(res, 400, openaiErrorBody({ message: 'invalid json', type: 'invalid_request_error', code: 'invalid_json' })); }
+  let canonical;
+  try { canonical = decodeResponsesRequest(payload); }
+  catch (e) {
+    if (e instanceof RequestValidationError) return json(res, 400, openaiErrorBody({ message: e.message, type: 'invalid_request_error', param: e.param || null, code: e.code }));
+    throw e;
+  }
+  const shouldStore = payload.store !== false;
+  const sink = createResponsesSink(res, {
+    request: canonical,
+    onFinish: (response) => {
+      if (!shouldStore) return response;
+      const assistant = canonicalAssistantFromOutput(response.output || []);
+      responseStore.put(apiOwner, response, { history: [...canonical.messages, assistant], inputItems: canonical.inputItems || [] });
+      return response;
+    },
+  });
   const metrics = newMetrics();
   return await handleProtocol(req, res, { payload: canonical, sink, metrics, recordModel: payload.model });
 }
@@ -857,6 +885,7 @@ const server = http.createServer(async (req, res) => {
   try {
     if (url.pathname === '/v1/messages' && req.method === 'POST') return await handleMessages(req, res);
     if (url.pathname === '/v1/chat/completions' && req.method === 'POST') return await handleChatCompletions(req, res);
+    if (url.pathname === '/v1/responses' && req.method === 'POST') return await handleResponses(req, res);
     if (url.pathname === '/v1/models' && req.method === 'GET') return await handleModels(req, res);
     if (url.pathname === '/v1/messages/count_tokens' && req.method === 'POST') {
       let cp = null; try { cp = JSON.parse((await readBody(req)).toString('utf8')); } catch {}
