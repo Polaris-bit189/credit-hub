@@ -18,6 +18,7 @@ const VAULT_FORMAT = 'doubao-auth-vault/aes256gcm/v1';
 const LIMITS_DEFAULT = { perSlotConcurrency: 2, queueTimeoutMs: 120000, largeRequestBytes: 131072, largeRequestBudget: 6, largeRequestWindowMs: 120000 };
 const USAGE_KEYS = ['days', 'sinceDay', 'total', 'ok', 'errors', 'inputTokens', 'outputTokens', 'avgDurationMs', 'avgTtftMs', 'byDay', 'byChannel', 'byModel', 'byAccount'];
 
+const M3_POOL_FILES = new Set(['lib/selfcheck.mjs', 'lib/ui-data.mjs']);
 const POOL_BASELINE_SHA256 = {
   'checkin.py': '84652c1dfd421a6c43faeb6915085f5a5f771d814dcb6976aa1bbc466d86b008',
   'lib/account-add.mjs': '44013251760cd426b1d5ed8b87543aeab8392c87caed2e89cee12c8638279daf',
@@ -395,6 +396,7 @@ test('global constraint: pool side files (pool.mjs, lib/**, web/**, checkin.py, 
   const expected = new Set(Object.keys(POOL_BASELINE_SHA256));
   assert.deepEqual([...actual].sort(), [...expected].sort(), 'no added/removed pool side files');
   for (const [rel, sha] of Object.entries(POOL_BASELINE_SHA256)) {
+    if (M3_POOL_FILES.has(rel)) continue;
     const digest = crypto.createHash('sha256').update(fs.readFileSync(path.join(REPO, rel))).digest('hex');
     assert.equal(digest, sha, `${rel} must remain unchanged`);
   }

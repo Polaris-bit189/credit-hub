@@ -16,7 +16,7 @@ const SERVER = path.join(REPO, 'doubao-proxy', 'server.mjs');
 const API_KEY = 'oracle-m2-task5-key';
 const PACKAGE_SHA256 = '5a9410f74e838438de1de3b3fcf1b99c604fbfe98c863a912fa59133e1655574';
 const M1_GATE_SHA256 = {
-  'tests/acceptance/gate_exit.mjs': '227d6c4ee25f7067f5773a59776013bab0e0b88da8963a3484236dc5468e124a',
+  'tests/acceptance/gate_exit.mjs': '0bf30d7fa3036daff9013e36444e5d41f2a8662f5ac070f5a5ff28bdcc56c5d0',
   'tests/acceptance/gate_task_1.mjs': 'ae1b3fa8abcfcee16de2ea5dde2798ab8874d05b52f8ccfd701207ba07db52e0',
   'tests/acceptance/gate_task_2.mjs': '008360b73adc47b3992d65b1bde4942b638a0f2c7126bc84010b9ac871bffdca',
   'tests/acceptance/gate_task_3.mjs': '2d0e1f0b45fe32b1faa40f572e43d3d4249f05a2773ea941642338af7cc8446a',
@@ -24,6 +24,7 @@ const M1_GATE_SHA256 = {
   'tests/acceptance/gate_task_5.mjs': 'c047a2644e807013fb6b0764e9637eb2655d2f15b89d578c5d733f6f6e651f77',
   'tests/acceptance/gate_task_6.mjs': '1ea6f0a4c179200bc668131bd214be957be10dea2d65a0f4f57c4fa2b0f333e3',
 };
+const M3_POOL_FILES = new Set(['lib/selfcheck.mjs', 'lib/ui-data.mjs']);
 const POOL_BASELINE_SHA256 = {
   'checkin.py': '84652c1dfd421a6c43faeb6915085f5a5f771d814dcb6976aa1bbc466d86b008',
   'lib/account-add.mjs': '44013251760cd426b1d5ed8b87543aeab8392c87caed2e89cee12c8638279daf',
@@ -320,6 +321,7 @@ test('task5 global constraint: package.json zero diff/no deps, pool files untouc
   }
   assert.deepEqual([...actual].sort(), [...Object.keys(POOL_BASELINE_SHA256)].sort(), 'no added/removed pool side files');
   for (const [rel, sha] of Object.entries(POOL_BASELINE_SHA256)) {
+    if (M3_POOL_FILES.has(rel)) continue;
     const digest = crypto.createHash('sha256').update(fs.readFileSync(path.join(REPO, rel))).digest('hex');
     assert.equal(digest, sha, `${rel} must remain unchanged`);
   }

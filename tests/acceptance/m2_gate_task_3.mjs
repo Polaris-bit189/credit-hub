@@ -210,12 +210,17 @@ test('task3: responses validate whitelist/decode canonical/usage helper', () => 
     () => validateResponsesRequest({ model: 'm', input: [] }),
     (e) => e instanceof RequestValidationError && /^input/.test(e.param),
   );
+  const imgValid = {
+    model: 'm',
+    input: [{ type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'https://example.com/i.png' }] }],
+  };
+  assert.equal(validateResponsesRequest(imgValid), imgValid, 'M3: 合法 input_image 通过校验');
   assert.throws(
     () => validateResponsesRequest({
       model: 'm',
-      input: [{ type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'https://example.com/i.png' }] }],
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'ftp://x/i.png' }] }],
     }),
-    (e) => e instanceof RequestValidationError && /图片输入尚未支持/.test(e.message),
+    (e) => e instanceof RequestValidationError && /image_url/.test(String(e.param)) && /图片/.test(e.message),
   );
 
   const decoded = decodeResponsesRequest({
@@ -462,8 +467,15 @@ test('task3 seam: POST /v1/responses returns OpenAI auth/validation/502 shapes a
       model: 'm-responses',
       input: [{ type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'https://example.com/i.png' }] }],
     });
-    assert.equal(img.status, 400);
-    assert.match(img.json?.error?.message || '', /图片输入尚未支持/);
+    assert.equal(img.status, 502, 'M3: 合法 input_image 走通道（隔离未登录为 502 而非 400）');
+
+    const imgBad = await post({
+      model: 'm-responses',
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'ftp://x/i.png' }] }],
+    });
+    assert.equal(imgBad.status, 400);
+    assert.match(String(imgBad.json?.error?.param || ''), /image_url/);
+    assert.match(imgBad.json?.error?.message || '', /图片/);
 
     const upstreamFail = await post({ model: 'm-responses', input: 'hello', store: false });
     assert.equal(upstreamFail.status, 502);

@@ -140,12 +140,17 @@ test('task2: exports, ignored whitelist and strict validateOpenAIChatRequest', (
     () => validateOpenAIChatRequest({ model: 'm', messages: [{ role: 'user', content: 'hi' }], n: 2 }),
     (e) => e instanceof RequestValidationError && e.param === 'n',
   );
+  const imgValid = {
+    model: 'm',
+    messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/x.png' } }] }],
+  };
+  assert.equal(validateOpenAIChatRequest(imgValid), imgValid, 'M3: 合法 image_url 通过校验');
   assert.throws(
     () => validateOpenAIChatRequest({
       model: 'm',
-      messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/x.png' } }] }],
+      messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'ftp://x/a.png' } }] }],
     }),
-    (e) => e instanceof RequestValidationError && /图片输入尚未支持/.test(e.message),
+    (e) => e instanceof RequestValidationError && /image_url/.test(String(e.param)) && /图片/.test(e.message),
   );
 });
 
@@ -377,8 +382,15 @@ test('task2 seam: POST /v1/chat/completions returns OpenAI auth/validation/502 s
       model: 'm-chat',
       messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] }],
     });
-    assert.equal(img.status, 400);
-    assert.match(img.json?.error?.message || '', /图片输入尚未支持/);
+    assert.equal(img.status, 502, 'M3: 合法 image_url 走通道（隔离未登录为 502 而非 400）');
+
+    const imgBad = await post({
+      model: 'm-chat',
+      messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'ftp://x/a.png' } }] }],
+    });
+    assert.equal(imgBad.status, 400);
+    assert.match(String(imgBad.json?.error?.param || ''), /image_url/);
+    assert.match(imgBad.json?.error?.message || '', /图片/);
 
     const okPayload = await post({ model: 'm-chat', messages: [{ role: 'user', content: 'hello' }] });
     assert.equal(okPayload.status, 502, 'isolated unlogged request must fall back to 502');
