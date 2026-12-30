@@ -19,7 +19,10 @@ pool 是唯一对外（本机）入口，负责**路由、故障转移、冷却�
 
 | 模块 | 职责 | 可单测 |
 |---|---|---|
-| `pool.mjs` | HTTP 入口 / 路由 / `/v1/messages` 编排（约 300 行） | 集成测 |
+| `pool.mjs` | 薄入口（56 行）：建 `createPoolApp` → 启动定时任务 / 监听端口 / 优雅退出 | 集成测 |
+| `lib/app.mjs` | `createPoolApp({configPath, dataDir, rootDir})` 应用工厂：全部运行时状态 + HTTP 路由表 + 所有 handler（`/v1/messages` 编排、探活、管理面、自检自修、定时任务） | 进程内集成测 |
+| `lib/dispatch.mjs` | 路由解析：`method + pathname → 路由名`（纯函数，含 `/admin/account/<action>` 前缀与 `isAdminPath` 鉴权范围） | ✅ |
+| `lib/provider-call.mjs` | 上游请求构造：OpenAI / Anthropic 两种 provider 的 URL / 头 / 体；真实路由与自检探活共用，避免两处拼装漂移 | ✅ |
 | `lib/config.mjs` | 配置加载（mtime+size 缓存，改文件即生效）、**原子写**（tmp+rename）、结构校验 | ✅ |
 | `lib/health.mjs` | Provider 运行时状态：冷却截止时间、成功/失败计数、最近错误、最近延迟 | ✅ |
 | `lib/failover.mjs` | **纯函数**：时间窗口、skipReason、planAttempts（含冷却兜底）、错误分类 | ✅ |
@@ -115,7 +118,7 @@ pool.mjs 同理支持 `CREDIT_HUB_DATA`（默认源码目录）隔离 `logs/` �
 - `tests/pool-core.test.mjs`：config / failover / health / daily-mark / upstream / http-util / tokens 单测。
 - `tests/shared-lib.test.mjs`：tokens、upstream-errors、classifyUpstreamError(limit)。
 - `tests/pool-context.test.mjs`：too_long 续试下一个 provider、学到上限后跳过、全链 too_long / context_limited → 400。
-- `tests/pool-timeouts.test.mjs`：真实子进程 + 假上游，验证 header 超时 502、流空闲超时收尾、`/admin/metrics`。
+- `tests/pool-timeouts.test.mjs`：进程内 createPoolApp + 假上游，验证 header 超时 502、流空闲超时收尾、`/admin/metrics`。
 - `tests/doubao-messages-format.test.mjs`：豆包提示词/标签解析纯函数。
 - 其余测试文件保持通过。`npm test` 共 87 个用例全绿。
 
@@ -127,6 +130,25 @@ pool.mjs 同理支持 `CREDIT_HUB_DATA`（默认源码目录）隔离 `logs/` �
    但看不了趋势；可加环形缓冲（最近 N 次延迟）或定时写 `state/metrics.json`。
 3. **上游上下文上限是「学到了才记」**：目前只在撞到 too_long 后记 5 分钟；可结合 `/codebuddyFE/models` 的 `maxInputTokens` 等目录信息预热。
 4. **下游协议适配统一**：三个 proxy 各自实现了一套 Anthropic SSE 拼装，可抽公共 `lib/anthropic-sse.mjs` 复用；token 估算已统一到 `lib/tokens.mjs`。
+
+## 15. pool 入口瘦身：`createPoolApp` 工厂 + 路由表 + 请求构造统一（2026-12-30）
+
+- **`lib/app.mjs`（新增）**：`createPoolApp({ configPath, dataDir, rootDir })` 把原来 `pool.mjs` 里的全部运行时状态
+  （store / health / ginkaMark / contextLimits / stickiness / accountPool / ui / accountAdd / selfcheck / logger）
+  和全部 handler（`/v1/messages` 编排、探活、管理面、自检自修、定时任务）收进一个工厂，**不再有模块级单例**。
+  返回 `{ server, store, health, …, start, shutdown, listen }`；`start(cfg)` 启动定时任务并监听端口，`shutdown()` 清定时器 + 刷日志退出。
+- **`pool.mjs`（56 行）**：只剩「建 app → 注册信号 → start」，角色退回真正的薄入口。
+- **`lib/dispatch.mjs`（新增）**：`resolveRoute(method, pathname)` 把一长串 `if (url.pathname === …)` 改成 `EXACT_ROUTES` 表 + 前缀规则
+  （`/admin/account/<action>` → `{name:'accountAction', params:{action}}`）；`isAdminPath()` 收敛 `/admin/*`、`/ui-data` 鉴权判定。
+  `app.mjs` 用 `ROUTE_HANDLERS[route.name]` 分发，新增端点只改两张表。
+- **`lib/provider-call.mjs`（新增）**：`buildProviderRequest({ pv, token, body, clientReq, accountHint })` 统一拼上游 URL/头/体
+  （OpenAI 兼容 vs Anthropic 兼容），真实路由与 `probeProvider` 共用同一份构造，消除两处手拼造成的探活/路由漂移。
+  导出 `isOpenAIProvider / openaiChatPath / upstreamUrl`。
+- **测试**：新增 `tests/provider-call.test.mjs`（5 项）、`tests/dispatch.test.mjs`（4 项）；
+  `tests/pool-failover.test.mjs` 改为**进程内**用 `createPoolApp` + `app.server.listen(0)`（不再 spawn 子进程），9 项全绿。
+  `node --test tests/*.test.mjs` 共 171 项全绿。
+- **其它并行改动**（同一天，另一条线）：`lib/selfcheck-host.mjs`（主机体检：磁盘/端口/watchdog）、`lib/selfcheck-report.mjs` 等，
+  已并入 `lib/app.mjs`（import `runHostChecks`、`crypto`）。
 ## 8. 账号级调度 + 会话粘性（M3 / P2）
 
 - **账号级冷却 + 指数退避**（`lib/health.mjs`）：`markAccountFail(provider, account, {seconds})` 只罚账号（`base*2^(n-1)`，封顶 300s），
@@ -251,12 +273,17 @@ pool.mjs 同理支持 `CREDIT_HUB_DATA`（默认源码目录）隔离 `logs/` �
   - 下一轮同对话请求命中空闲会话时**只发增量**（`renderDeltaPrompt`：跳过 assistant 回声，只渲染新 user/tool_result 文本），
     经 `session/prompt` 直接续聊；失败（超长/会话失效）关掉它并用完整（截断后的）历史开新会话重发一次（保底 = 原行为）。
   - 命中判定 `idleDeltaFor`（纯函数）：账号 / tools 指纹 / system 指纹 / model / effort 全一致，
-    且新请求 messages 是会话已消费消息（`seen` = 每条消息发送文本的 sha1 序列，不含 cache_control 等易变字段）的严格前缀延伸、结尾是 user 消息。
+    且新请求 messages 是会话已消费消息（`seen` = 每条消息发送文本的 sha1 序列，不含 cache_control 等易变字段）的严格前缀延伸、结尾是 user 消息
+    （末尾由 Claude Code 追加的 `role:"system"` 提醒先跳过再判结尾，提醒仍随增量渲染为 `[系统]` 发出）。
+  - 2026-12-30 实测定位复用打不中的真因并修：① Claude Code 每次请求在 messages 末尾追加 `role:"system"` 的 `<total_tokens>N tokens left</total_tokens>` 提醒，
+    原「最后一条必须是 user」判定直接拒绝；② system 末尾被追加纯文本 `gitStatus:` 快照（工作区 M/?? 状态与 Recent commits，文件一改就变）与 `<total_tokens>N` 计数。
+    `stableSystemText` 现在从 `gitStatus:` 标记起截断快照、抹平 `<total_tokens>` 计数，再剥 `<env>`/日期/cwd 等动态片段后算指纹。
+    探针连续三轮：冷启动 7.3s → 复用 4.1s → 4.5s；git 工作区变动与含工具回合后的下一轮 user 消息均命中复用。
   - 工具回合的续接（MCP `tool_result` 回填）路径不变，续接后同样更新 `seen`，回合以 final 收尾后进入空闲可复用态。
   - `doubao-proxy/server.mjs`：ACP task 增加 `system`（算 system 指纹用）。
 - 实测（8791 `/v1/messages` 带 tools 同一对话连续三轮）：11.4s → 4.5s → 3.9s；
   runner 层工具回合：新会话 14.3s → tool_result 续接 3.1s → 下一轮 user 消息（增量复用）4.1s。
-- 测试：`tests/doubao-acp-reuse.test.mjs`（6 项纯函数：hashMessages / toolsFingerprint / sysFingerprint / renderDeltaPrompt / idleDeltaFor）。
+- 测试：`tests/doubao-acp-reuse.test.mjs`（10 项纯函数：hashMessages / toolsFingerprint / sysFingerprint（stableSystemText 剥掉 `<env>`、日期、cwd、git 状态快照、`<total_tokens>` 计数后的稳定部分）/ renderDeltaPrompt / idleDeltaFor）。
 - 已知：会话复用仅命中同对话后续轮次；首轮仍是冷启动 ~10-14s（方差大）。新会话结束 10 分钟内会在 `doubao.err.log` 看到 `[acp] 复用空闲会话，只发增量 N 字符`。
 
 ## 14. 积分归零账号直接打标签跳过（2026-12-30）
@@ -268,3 +295,110 @@ pool.mjs 同理支持 `CREDIT_HUB_DATA`（默认源码目录）隔离 `logs/` �
   探活（`probeProvider`）detail 写「账号积分归零，已跳过（zero_credit: …）」；`/admin/metrics` 的 `accounts[].zeroCredit` 布尔标签同步暴露。
 - 余额缓存 TTL（默认 60s，测试 30ms）过期后会重新查余额，签到/重置后积分恢复即自动重新参与选号。
 - 测试：`tests/pool-multi-account.test.mjs` 更新为 11 项（新增纯函数归零过滤 + e2e zero_credit 标签用例）。
+
+## 16. P1：provider 能力标志化 / count_tokens 统一口径 / config.update 事务化（2026-12-30）
+
+- **provider 能力标志**（`lib/failover.mjs`）：新增 `retries401OnRefresh(providerName, pv)`，把原来 `app.mjs` 里写死的
+  `entry.provider === 'minimax' && upstream.status === 401` 改成读能力标志——默认 minimax（或 `accountsKind==='minimax'`）才在 401 时
+  强制刷新重试，可用 `pv.refreshOn401` 显式开/关。与已有的 `isExhaustible`（`exhaustOn429`）对称，接新 provider 不用改核心分支。
+- **count_tokens 统一口径**（`lib/app.mjs` `handleCountTokens`）：原来按原始 JSON 字符数另算一套（还会把 JSON 语法噪音算进去）；
+  改为复用 `estimateRequestTokens(payload)`（system / tool_use / tool_result / tools 都计入），与路由预判口径一致；非法 JSON 回落 `estimateTokens(text)`。
+- **config.update 事务化**（`lib/config.mjs`）：`createConfigStore` 新增 `update(fn)`（读-深拷贝-改-校验-原子写 + 通知）与
+  `onChange(fn)` 订阅（`save`/`update` 后触发，返回取消函数）。`app.mjs` 在 `store.onChange` 里统一做 `ui.clearCache()` + `accountPool.reset()`；
+  `handleAdminModel`（改 key / 改模型 / 换链）与 `handleAdminApikey` 的 save 分支改用 `store.update`——修掉了此前改 apiKey 漏掉缓存失效的隐患。
+- **测试**：`tests/pool-core.test.mjs` 增 `retries401OnRefresh` 与 `config.update/onChange` 用例；`tests/pool-failover.test.mjs` 增 count_tokens 口径用例。
+  `npm test` 共 174 项全绿。
+
+## 17. 第二轮 P1：message-dispatch 抽取 + account-add 配置写入收口（2026-12-30）
+
+- **lib/message-dispatch.mjs（新增，225 行）**：把 app.mjs 的 handleMessages（237 行、5 层嵌套）里的上游尝试循环整段搬出来，
+  导出 createMessageDispatcher({health, accountPool, stickiness, logError, accessLog, nowMs}) →
+  返回 async dispatchToUpstream({cfg, routeName, plan, payload, req, res, clientAbort, fx, timeouts, sticky, ck, estimate, internal, seedTried})
+  → {responded, tried, logLine, tooLongDetail}。运行状态全由 deps 注入，可直接单测故障路径。
+  handleMessages 只剩 66 行：鉴权 → 读体 → 选路由 → planAttempts → 调 dispatcher → 组织 400/502 回包。app.mjs 1061 → 888 行。
+- **lib/account-add.mjs**：新增内部 updateConfig(fn)（structuredClone → fn → saveCfg → onChanged），
+  把 remove 的付费兜底分支 / ginkaKey / ginkaClear / paidSave 四处各写一遍的 structuredClone + saveCfg + onChanged 收敛到一处。
+- **测试**：新增 tests/message-dispatch.test.mjs 4 项（500 换下一个并 markOk、429+额度用尽标耗尽、too_long 不冷却且记录上限、账号池全归零打标签跳过）。
+- 注：同一天另一条并行工作线在写 lib/repair-* 与 lib/config-actions.mjs（repair-store 有 1 个用例当前失败，非本轮改动）。
+
+## 18. 测试全面进程内化 + 缓存失效核对（2026-12-30）
+
+- **5 个 spawn 子进程集成测全部改为进程内**：`pool-timeouts`、`pool-context`、`openai-adapter`(e2e 段)、
+  `pool-accounts-e2e`、`pool-multi-account` 改为 `createPoolApp` + `app.server.listen(0)` + 随机端口 `baseUrl`，
+  超时用例不再等真实进程启动，整套集成测从秒级 spawn 开销降到毫秒级。
+  至此只有 `tests/doubao-server.test.mjs` 仍 spawn（它起的是 doubao-proxy 服务器而非 pool app，不在范围内）。
+- **缓存失效调用核对**：`store.onChange` 已统一覆盖「改 config → ui.clearCache + accountPool.reset」；
+  `accountAdd.onChanged` 仍保留同两份调用，因为账号文件（state/*.json）变动不走 store.save（已加注释说明）。
+  其余 4 处（签到 / 自检 / 修 token / reset-cooldown）是独立动作，保留。
+- `npm test` 226 项全绿。
+
+## 19. 自检优化 + LLM 自修（M4，2026-12-30）
+
+- **自检报告模型**（`lib/selfcheck-report.mjs` 新增，纯函数）：每条检查补 `severity`（blocker/major/minor/info）+ `transient` + `code`；
+  `status` 四值（ok/warn/fail/skip）保持不变（旧 UI/测试照旧读）。报告新增 `summary`（含 blocker/major/minor/info 计数）与
+  `verdict { level: ready|degraded|down|unknown, usableNow, recoverableToday, headline, blockers, majors }`。
+  结论判定顺序：配置读不出 → unknown；有 blocker → down；e2e 失败且不可恢复 → down，可恢复/临时 → degraded；
+  默认路由可用 → ready；否则按 `getRouteUsability`（usableNow/recoverableToday）判 degraded/down/unknown。
+- **下游探活误报修复**（`lib/selfcheck.mjs` `checkDownstream`）：原先一律打 `/health`、404 直接判 fail（18318 每天固定假故障）。
+  改为两步：先 TCP 连通性（拒绝/超时才是 fail/major）→ 再 HTTP GET（404/405 = warn/minor「进程存活无 /health」，401/403 = warn/minor，
+  5xx = warn/major，无响应 = warn/major）。provider 可选 `healthPath`（`/` 开头、≤100、无控制字符）；配置了还给 404 记 warn/major（配置写错）。
+  占位槽没填 key 不检查；额度池自身监听 origin 不纳入下游检查（`selfOrigins`，延迟取值）。
+- **并发探活 + 端到端真请求**：`checkProbes` 改 `mapLimit` 并发（`cfg.selfcheck.probe.concurrency` 默认 4，同一 provider 多账号仍在
+  `probeProvider` 内串行）；`probeProvider` 支持 `opts.timeoutMs`（`selfcheck.probe.timeoutMs` 默认 15000）并返回
+  `httpStatus/errorKind/transient`；`classifyProbeFailure`：429/5xx/超时 → warn（minor/major/transient），鉴权/不可达/模型不存在仍 fail。
+  新增端到端检查 `e2eProbe`：loopback 打自己的 `/v1/messages`（`max_tokens: 8`），**走内部请求令牌**（`x-credit-hub-internal`），
+  `handleMessages` 用 `fx`（`noopEffects`/`realEffects`）把 12 处运行态写入（health.markFail/markAccountFail/markOk、stickiness.set、
+  contextLimits.observe、ginkaMark.mark）全部旁路，探针不污染冷却/粘性/耗尽标记。**启动顺序**：`start()` 改为 `listen(cfg, () => maybeSelfcheck())`，
+  先监听成功再跑自检（否则启动补跑时 e2e 与端口检查必误报）。
+- **主机侧检查**（`lib/selfcheck-host.mjs` 新增，全部依赖注入）：`host.disk`（<512MB fail/blocker，<2GB 或 <5% warn/major）、
+  `host.writable`（state/config 目录可写）、`host.logs`（logs/*.log 总量 >50MB warn/minor、>200MB warn/major）、
+  `host.state`（state 体积只报 info，>4GB 才 warn/minor，**永不自动清理**）、`host.port`（非 loopback 暴露 warn/major）、
+  `host.watchdog`（心跳文件缺失 skip；>120s 或 PID 不存在 warn/major）。目录体积遍历限 1.5s 预算。
+- **LLM 自修（受控）**：
+  - `lib/config-actions.mjs`（新增）：`applyConfigAction(cfg, action)` 共享配置原语（`set_provider_api_key` 仅 admin 路由用 / `set_provider_model` /
+    `set_route_chain`），原型污染键拒绝、链保留 window、试跑 `validateConfig`；`handleAdminModel` 改为复用 `actionFromLegacyBody` + `applyConfigAction`。
+  - `lib/repair-actions.mjs`（新增）：动作白名单（状态类 `clear_cooldown/clear_account_cooldowns/clear_exhausted/run_checkin/refresh_tokens/restart_downstream`，
+    配置类 `set_provider_model/set_route_chain/set_default_route` 只提议，**不暴露 apiKey 动作**）、schema 校验、单次条数上限（5 状态 / 3 配置）、
+    `createStateExecutor` 前置校验（clear_cooldown 先探活通过才清、clear_account_cooldowns 清账号池 provider 的全部账号级冷却（无探活前置，否则账号全冷却时永远卡死）、run_checkin 6h 内不重复、restart 只认固定 origin）。`set_default_route` 在 `lib/config-actions.mjs` 里（`defaultRoute -> route`，必须已存在，试跑 validateConfig）。
+  - `lib/repair-planner.mjs`（新增）：工单构造（脱敏 config 摘要 + 失败检查 + 已脱敏日志尾 + allowedActions）、两层脱敏（精确替换 cfg 密钥 +
+    正则兜底 sk-/Bearer/JWT/?token=）、`parseJsonObject`（去围栏 + 括号深度扫描，解析失败返回 null 不 eval）、`diagnoseWithLLM`（loopback 带内部令牌，
+    `x-credit-hub-mode: repair`，`max_tokens` 1500，timeout 45s）。
+  - `lib/repair-store.mjs`（新增）：提议落盘 `state/repair-proposals-YYYY-MM-DD.json`（24h 过期，保留 7 天）、配额/指纹/熔断
+    （`state/repair-quota-YYYY-MM-DD.json` 按天 + `state/repair-state.json` 跨天保存指纹/熔断 — 指纹 6h 冷却、48h 最多 2 次、needs_human；
+    每日 2 次诊断、定时最多 1 次、配置批准每日 3 次；连续 2 次失败熔断 6h、429 退避 1h）、`state/config-backups/config-<id>.json` 备份。
+  - `lib/repair-worker.mjs`（新增）：`runAfterSelfcheck(report)`（无 major/blocker → not_needed 不烧 token → 否则诊断 → 状态类执行 + 配置类提议 →
+    状态动作成功则复检 → 修好清指纹）、`decide({id,decision})`（approve 校验 baseConfigHash 一致 → 备份 → 应用 → applied；reject），
+    `rollback({id})`（读备份写回），`status()`（pending/applied/quota）。
+- **端点**：`GET /admin/selfcheck` 增 `repair` 摘要；`POST /admin/selfcheck` 支持 `{diagnose:false}`，默认跑完自检后接 `repairWorker.runAfterSelfcheck`；
+  新增 `POST /admin/repair/decide {id, decision}`、`POST /admin/repair/rollback {id}`（dispatch 表已注册）。定时自检后也跑一次（scheduled=true）。
+  `CREDIT_HUB_SELFCHECK_SCHEDULE=off` 可关掉定时自检（测试/隔离）。
+- **UI**（`web/app.js`）：`renderSelfcheck` 顶部加 verdict 结论 badge（ready/degraded/down/unknown）+ severity 标记 + 扩展 summary；
+  独立 `#repairBox`（`renderRepairBox`，`dataset.sig` 幂等渲染，3s 轮询不抹掉确认态），显示最近诊断状态 / 待批准提议（两段式确认：批准 → 确认写入 config.json / 取消；
+  拒绝）/ 已应用（回滚），`window._repairConfirming` + `window._repairBusy` 闭包。
+- **测试**：`tests/selfcheck-report.test.mjs`(11)、`tests/selfcheck-host.test.mjs`(8)、`tests/config-actions.test.mjs`(8)、
+  `tests/repair-actions.test.mjs`(17)、`tests/repair-plan.test.mjs`(11)、`tests/repair-store.test.mjs`(10)、`tests/repair-flow.test.mjs`(9)；
+  `tests/pool-selfcheck.test.mjs` 注入 `tcpProbe` 并把 429/5xx 语义改 warn。全量 `npm test` 235 项全绿。
+
+## 20. LLM 自修开关 / 人工确认 / 输出长度修复（2026-12-30）
+
+- **两个开关（`config.json` 的 `selfcheck.repair`）**：
+  - `enabled: false` —— 彻底关掉 LLM 自修（`runAfterSelfcheck` 直接返回 `status:'disabled'`，不诊断、不烧 token、不动手）；
+    默认开启（缺省 / `true`）。
+  - `autoExecute: false` —— 状态类动作（`clear_cooldown` / `clear_account_cooldowns` / `clear_exhausted` / `run_checkin` / `refresh_tokens` / `restart_downstream`）
+    **不再自动执行**，全部降级成「待确认提议」（`kind:'state'`），在 `/ui` 的 AI 自修区点「执行」→ 二段确认后才真正跑；
+    `kind:'config'`（`set_provider_model` / `set_route_chain` / `set_default_route`）照旧走「批准 → 确认写入 config.json」。默认 `true`（自动）。
+  - 现网 config 已设为 `{"enabled": true, "autoExecute": false}`：AI 只提议，动手前必须经人确认。
+- **决定/回滚对 state 提议的处理（`lib/repair-worker.mjs` `decide` / `rollback`）**：
+  - `decide(approve)` 且 `kind:'state'` → `executor.execute(action)`（仍带前置校验）；成功记 `applied`，失败记 `failed`（含 `result` 原因）。
+    接口层永远按「请求已处理」返回 200 + `{status:'applied'|'failed', detail}`。
+  - `rollback` 对 `kind:'state'` 返回 409「状态类动作不可回滚（无配置备份）」（UI 也不给它回滚按钮）。
+  - `repair-store` 提议新增 `kind` 字段（默认 `'config'`）与 `failedProposals()`；`worker.status()` 增 `failed` 列表；UI 增「已确认但执行失败」区。
+- **无解时明确标注（不再静默空跑）**：模型 `actions` 为空 / 全部被白名单拒绝 → `runAfterSelfcheck` 返回 `needsHuman: true`，
+  写进 `report.repair.needsHuman`，`/ui` 最近诊断行显示「需人工处理（白名单里没有能直接修这类故障的动作）」，日志打 `[repair] 模型未给出可执行动作，需人工处理`。
+- **输出被截断导致 `parse_failed` 的修复（`lib/repair-planner.mjs`）**：`DEFAULT_MAX_TOKENS` 1500 → 3000，SYSTEM_PROMPT 第 7 条要求
+  diagnosis/rationale 各 ≤120 字（实测模型 rationale 写长会被 1500 token 截断，括号不闭合 → parseJsonObject 返回 null）。
+  UI 对 `parse_failed` 的 reason 只显示前 80 字符。
+- **测试**：`tests/repair-flow.test.mjs` 增 3 项（`enabled=false` 不诊断不执行、`autoExecute=false` 状态动作转提议且批准后才执行、空 actions → `needsHuman`），
+  该文件 12 项；全量 `node --test tests/*.test.mjs` 241 项全绿。
+- **线上验证**：8799 重启后手动 `POST /admin/selfcheck {}` → `verdict=ready`、`repair.status=diagnosed`、`needsHuman=true`（max_tokens 3000 后不再 parse_failed）；
+  `/ui` 自修区正常渲染「最近诊断：已诊断 · 需人工处理（…）」「今日诊断 1/2 · 配置批准 0/3」。

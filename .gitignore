@@ -34,6 +34,10 @@ doubao-proxy/.codebuddy/
 .gateway/
 doubao-auth-*.json
 
+# SDD 工作区快照（本地过程文件，不入库）
+.superpowers/
+.tmp/
+
 # 编辑器 / 系统
 .idea/
 .vscode/

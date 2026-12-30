@@ -110,11 +110,17 @@ ANTHROPIC_API_KEY=<config.json 里的 poolApiKey>
 ## 目录结构
 
 ```
-pool.mjs                 入口：路由 / 链路编排 / 管理面 / 静态页
+pool.mjs                 入口：加载配置并启动 lib/app.mjs 创建的 HTTP 服务
 lib/                     业务模块（见 docs/architecture.md）
-  config.mjs health.mjs failover.mjs upstream.mjs daily-mark.mjs
-  http-util.mjs ui-data.mjs logger.mjs tokens.mjs context-limits.mjs
-  stickiness.mjs accounts.mjs openai-adapter.mjs selfcheck.mjs account-add.mjs
+  app.mjs                 createPoolApp 应用工厂：运行时状态 + 路由分发 + 各 handler
+  dispatch.mjs            路由表（method + pathname → 路由名）
+  message-dispatch.mjs    /v1/messages 上游尝试循环（故障转移 / 账号池 / 上下文上限）
+  provider-call.mjs       上游请求构造（Anthropic / OpenAI 两种 provider）
+  config.mjs config-actions.mjs health.mjs failover.mjs upstream.mjs upstream-errors.mjs
+  daily-mark.mjs tokens.mjs context-limits.mjs stickiness.mjs accounts.mjs
+  openai-adapter.mjs account-add.mjs http-util.mjs ui-data.mjs logger.mjs
+  selfcheck.mjs selfcheck-report.mjs selfcheck-host.mjs
+  repair-planner.mjs repair-actions.mjs repair-store.mjs repair-worker.mjs
 web/                     管理页（index.html / styles.css / app.js）
 doubao-proxy/            豆包直连反代（server.mjs + direct-api / direct-auth / cli-profiles ...）
 workbuddy-api-proxy/     WorkBuddy 网关（git submodule）
