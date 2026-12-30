@@ -138,3 +138,40 @@ test('GET /admin/models 需鉴权并返回目录快照', async () => {
   assert.ok(Array.isArray(j.models));
   assert.equal(typeof j.generatedAt, 'string');
 });
+
+test('POST /v1/chat/completions 无 key → 401 OpenAI 错误形状', async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/chat/completions`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'x', messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(r.status, 401);
+  const j = await r.json();
+  assert.equal(j.error.type, 'invalid_request_error');
+  assert.equal(j.error.code, 'invalid_api_key');
+  assert.equal(j.type, undefined);
+});
+
+test('POST /v1/chat/completions 未知字段 → 400 且 param 指出字段', async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/chat/completions`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'x', messages: [{ role: 'user', content: 'hi' }], bogus_field: 1 }),
+  });
+  assert.equal(r.status, 400);
+  const j = await r.json();
+  assert.equal(j.error.type, 'invalid_request_error');
+  assert.equal(j.error.code, 'unsupported_parameter');
+  assert.equal(j.error.param, 'bogus_field');
+});
+
+test('POST /v1/chat/completions 合法请求走共享通道（隔离下 502 OpenAI 错误形状）', async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/chat/completions`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'x', messages: [{ role: 'user', content: 'hi' }], stream: false }),
+  });
+  assert.equal(r.status, 502);
+  const j = await r.json();
+  assert.equal(j.error.type, 'server_error');
+  assert.equal(j.error.code, 'upstream_error');
+  assert.equal(j.type, undefined);
+  assert.equal(typeof j.error.message, 'string');
+});

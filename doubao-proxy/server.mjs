@@ -30,6 +30,8 @@ import { validateAnthropicMessages, RequestValidationError } from './validate.mj
 import { createUsageLog } from './usage.mjs';
 import { createSlotLimiter } from './limits.mjs';
 import { mergeCatalog, modelListPayload } from './catalog.mjs';
+import { decodeAnthropicRequest, createAnthropicSink } from './core/request.mjs';
+import { decodeOpenAIChatRequest, createOpenAIChatSink, openaiErrorBody } from './core/openai-chat.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = process.env.DOUBAO_PROXY_CONFIG || path.join(__dirname, 'doubao-config.json');
@@ -169,7 +171,7 @@ async function acpAccountCandidates(preferredKey = '') {
 }
 
 /** 带 tools 的请求走 ACP Task 通道（豆包 CLI，扣积分，MCP 工具注入） */
-async function handleAcpMessages(req, res, payload) {
+async function handleAcpMessages(req, res, payload, sink) {
   const metrics = payload.__metrics || null;
   const large = limiter.isLarge(Buffer.byteLength(JSON.stringify(payload || {})));
   let clientGone = false;
@@ -186,45 +188,24 @@ async function handleAcpMessages(req, res, payload) {
   const inputEstimate = estimateTokens(promptText + guide + JSON.stringify(toBridgeTools(payload.tools || []))) || 1;
   // 失败路径也记录本地估算输入 token
   if (metrics) metrics.inputEstimate = inputEstimate;
+  sink.setInputTokens?.(inputEstimate);
 
-  let nextIndex = 0;   // 下一个可用 content block 下标
-  let openType = null; // 当前打开的块类型：'thinking' | 'text' | null
-  let openIndex = -1;
-  let sseStarted = false;
   let streamedText = '';
   let streamedThought = '';
-
-  // 收到请求会立刻发一条 thinking 占位（见 baseTask 下方 pushThought 调用），所以 200 头通常已发出；
-  // 之后才出现的上下文超长错误改走 SSE 的 error 事件（见 outcome 错误分支），不再回 HTTP 400。
-  const startSse = () => {
-    if (sseStarted || !payload.stream) return;
-    sseStarted = true;
-    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });
-    try { res.socket?.setNoDelay?.(true); } catch {}
-    sendSse(res, 'message_start', { type: 'message_start', message: { id: 'msg_' + crypto.randomBytes(8).toString('hex'), type: 'message', role: 'assistant', model: payload.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: inputEstimate, output_tokens: 0 } } });
-  };
-  const closeOpenBlock = () => {
-    if (openType === null) return;
-    sendSse(res, 'content_block_stop', { type: 'content_block_stop', index: openIndex });
-    openType = null;
-  };
-  const ensureBlock = (type) => {
-    if (openType === type) return;
-    closeOpenBlock();
-    openIndex = nextIndex++;
-    openType = type;
-    sendSse(res, 'content_block_start', { type: 'content_block_start', index: openIndex, content_block: type === 'thinking' ? { type: 'thinking', thinking: '' } : { type: 'text', text: '' } });
-  };
-
   // 模型真实吐出的内容是否已流出（用于判断出错时还能不能换账号重来 / 回 400）。
-  // 和 sseStarted 不同：开流占位（「已接收请求」thinking）不算真实内容。
+  // 开流占位（「已接收请求」thinking）不算真实内容。
   let streamedReal = false;
   const pushThought = (d) => {
     if (!payload.stream || clientGone || !d) return;
-    startSse();
-    ensureBlock('thinking');
-    sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: openIndex, delta: { type: 'thinking_delta', thinking: d } });
+    sink.start();
+    sink.thinking(d);
     streamedThought += d;
+  };
+  const pushText = (d) => {
+    if (!payload.stream || clientGone || !d) return;
+    sink.start();
+    sink.text(d);
+    streamedText += d;
   };
 
   const baseTask = {
@@ -246,10 +227,7 @@ async function handleAcpMessages(req, res, payload) {
       if (!payload.stream || clientGone || !d) return;
       streamedReal = true;
       if (metrics && metrics.ttftMs === null) metrics.ttftMs = Date.now() - metrics.startedAt;
-      startSse();
-      ensureBlock('text');
-      sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: openIndex, delta: { type: 'text_delta', text: d } });
-      streamedText += d;
+      pushText(d);
     },
   };
 
@@ -335,27 +313,18 @@ async function handleAcpMessages(req, res, payload) {
     if (isTooLong(msg)) {
       const m = `prompt is too long: ${msg.slice(0, 200)}`;
       try { fs.appendFileSync(path.join(__dirname, '..', 'logs', 'pool-errors.log'), new Date().toISOString() + ' [doubao] toollong ' + m + '\n'); } catch {}
-      if (sseStarted) {
-        // 占位 thinking 已经开流（200 头已发），400 已发不出去：用 SSE 的 error 事件告知，
-        // SDK 会把它当 APIError 抛出，Claude Code 仍按 "prompt is too long" 触发压缩重试。
-        try {
-          closeOpenBlock();
-          sendSse(res, 'error', { type: 'error', error: { type: 'invalid_request_error', message: m } });
-          res.end();
-        } catch { /* 连接已断 */ }
+      if (sink.started) {
+        // 占位 thinking 已经开流（200 头已发），400 已发不出去：用协议错误事件告知
+        sink.streamErrorEvent({ message: m, type: 'invalid_request_error' });
         return;
       }
-      return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: m } });
+      return sink.error(400, { type: 'invalid_request_error', message: m });
     }
     const errMsg = tried.length > 0 ? `所有豆包账号都失败: ${tried.join(' | ')}` : (msg || 'doubao ACP error');
     if (payload.stream) {
-      startSse();
-      closeOpenBlock();
-      sendSse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { input_tokens: inputEstimate, output_tokens: estimateTokens(streamedText + streamedThought) } });
-      sendSse(res, 'message_stop', { type: 'message_stop' });
-      res.end();
+      sink.finish({ blocks: [], stopReason: 'end_turn', usage: { inputTokens: inputEstimate, outputTokens: estimateTokens(streamedText + streamedThought) } });
     } else {
-      json(res, 502, { type: 'error', error: { type: 'upstream_error', message: errMsg } });
+      sink.error(502, { type: 'upstream_error', message: errMsg });
     }
     return;
   }
@@ -375,27 +344,46 @@ async function handleAcpMessages(req, res, payload) {
   const usage = { input_tokens: inputEstimate, output_tokens: outputEstimate };
 
   if (payload.stream) {
-    startSse();
-    closeOpenBlock();
+    sink.start();
+    sink.closeOpen();
     for (const b of blocks) {
-      if (b.type === 'tool_use') {
-        const idx = nextIndex++;
-        sendSse(res, 'content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'tool_use', id: b.id, name: b.name, input: {} } });
-        sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'input_json_delta', partial_json: JSON.stringify(b.input) } });
-        sendSse(res, 'content_block_stop', { type: 'content_block_stop', index: idx });
-      }
+      if (b.type === 'tool_use') sink.toolUse(b);
     }
-    sendSse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: hasTool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage });
-    sendSse(res, 'message_stop', { type: 'message_stop' });
-    res.end();
+    sink.finish({ blocks, stopReason: hasTool ? 'tool_use' : 'end_turn', usage: { inputTokens: usage.input_tokens, outputTokens: usage.output_tokens } });
     return;
   }
 
-  json(res, 200, {
-    id: 'msg_' + crypto.randomBytes(8).toString('hex'), type: 'message', role: 'assistant', model: payload.model,
-    content: blocks, stop_reason: hasTool ? 'tool_use' : 'end_turn', stop_sequence: null,
-    usage,
-  });
+  sink.finish({ blocks, stopReason: hasTool ? 'tool_use' : 'end_turn', usage: { inputTokens: usage.input_tokens, outputTokens: usage.output_tokens } });
+}
+
+function newMetrics() {
+  return { startedAt: Date.now(), ttftMs: null, reuse: false, account: '', channel: 'chat', inputEstimate: null, outputTokens: null, ok: undefined };
+}
+
+/** 协议无关的请求收尾：统一异常标记与用量账本记录。 */
+async function handleProtocol(req, res, { payload, sink, metrics, recordModel }) {
+  try {
+    await dispatchMessages(req, res, payload, metrics, sink);
+  } catch (e) {
+    // 异常路径在 finally 记录前标记失败，避免 500 异常被记成 200 成功
+    metrics.ok = false;
+    if (!res.headersSent) metrics.errorStatus = 500;
+    throw e;
+  } finally {
+    usageLog.record({
+      channel: metrics.channel,
+      ok: metrics.ok === true || (metrics.ok !== false && res.statusCode >= 200 && res.statusCode < 400),
+      status: metrics.errorStatus ?? res.statusCode,
+      model: recordModel !== undefined ? String(recordModel || '') : String(payload.model || ''),
+      account: metrics.account || String(res.getHeader?.('x-doubao-account') || ''),
+      durationMs: Date.now() - metrics.startedAt,
+      ttftMs: metrics.ttftMs,
+      inputTokens: metrics.inputEstimate,
+      outputTokens: metrics.outputTokens,
+      reuse: metrics.reuse === true,
+      stream: !!payload.stream,
+    });
+  }
 }
 
 async function handleMessages(req, res) {
@@ -409,33 +397,29 @@ async function handleMessages(req, res) {
     }
     throw e;
   }
-  const metrics = { startedAt: Date.now(), ttftMs: null, reuse: false, account: '', channel: 'chat', inputEstimate: null, outputTokens: null, ok: undefined };
-  try {
-    await dispatchMessages(req, res, payload, metrics);
-  } catch (e) {
-    // 异常路径在 finally 记录前标记失败，避免 500 异常被记成 200 成功
-    metrics.ok = false;
-    if (!res.headersSent) metrics.errorStatus = 500;
+  const canonical = decodeAnthropicRequest(payload);
+  const sink = createAnthropicSink(res, { request: canonical });
+  const metrics = newMetrics();
+  return await handleProtocol(req, res, { payload: canonical, sink, metrics, recordModel: payload.model });
+}
+
+async function handleChatCompletions(req, res) {
+  if (!authOk(req)) return json(res, 401, openaiErrorBody({ message: 'invalid doubao api key', type: 'authentication_error', code: 'invalid_api_key' }));
+  let payload;
+  try { payload = JSON.parse((await readBody(req)).toString('utf8')); } catch { return json(res, 400, openaiErrorBody({ message: 'invalid json', type: 'invalid_request_error', code: 'invalid_json' })); }
+  let canonical;
+  try { canonical = decodeOpenAIChatRequest(payload); }
+  catch (e) {
+    if (e instanceof RequestValidationError) return json(res, 400, openaiErrorBody({ message: e.message, type: 'invalid_request_error', param: e.param || null, code: e.code }));
     throw e;
-  } finally {
-    usageLog.record({
-      channel: metrics.channel,
-      ok: metrics.ok === true || (metrics.ok !== false && res.statusCode >= 200 && res.statusCode < 400),
-      status: metrics.errorStatus ?? res.statusCode,
-      model: String(payload.model || ''),
-      account: metrics.account || String(res.getHeader?.('x-doubao-account') || ''),
-      durationMs: Date.now() - metrics.startedAt,
-      ttftMs: metrics.ttftMs,
-      inputTokens: metrics.inputEstimate,
-      outputTokens: metrics.outputTokens,
-      reuse: metrics.reuse === true,
-      stream: !!payload.stream,
-    });
   }
+  const sink = createOpenAIChatSink(res, { request: canonical, includeUsage: payload.stream_options?.include_usage === true });
+  const metrics = newMetrics();
+  return await handleProtocol(req, res, { payload: canonical, sink, metrics, recordModel: payload.model });
 }
 
 /** 按 tools 与配置选择通道（原 handleMessages 的通道路由部分，逻辑不变）。 */
-async function dispatchMessages(req, res, payload, metrics) {
+async function dispatchMessages(req, res, payload, metrics, sink) {
   const hasTools = Array.isArray(payload.tools) && payload.tools.length > 0;
   // 带 tools 时走哪条路：cfg.chatTools（或环境变量 DOUBAO_CHAT_TOOLS）= 'expert' | 'fast'
   // → 先走直连 Chat 的 Chat 模式模型（带 10040 真实思考块 + 服务端会话续轮），失败且 ACP 可用再回落 ACP；
@@ -444,13 +428,13 @@ async function dispatchMessages(req, res, payload, metrics) {
   const useChatTools = chatToolsMode === 'expert' || chatToolsMode === 'fast';
   if (hasTools) {
     if (useChatTools) {
-      const done = await runChatChannel(req, res, payload, { fallback: acpEnabled, chatModelMode: chatToolsMode, metrics });
+      const done = await runChatChannel(req, res, payload, { fallback: acpEnabled, chatModelMode: chatToolsMode, metrics, sink });
       if (done) return;
       // Chat 失败且尚未写响应（fallback: acpEnabled）：落到下面的 ACP 通道兜底
     }
     if (!acpEnabled) {
       // ACP 不可用且没走 Chat 工具通道：保持旧行为（Work 模型直连 Chat）
-      if (!useChatTools) await runChatChannel(req, res, payload, { metrics });
+      if (!useChatTools) await runChatChannel(req, res, payload, { metrics, sink });
       return;
     }
     // 带 tools 的请求走 ACP Task 通道（Task 模式工具调用可靠、上下文另有截断兜底）
@@ -475,11 +459,11 @@ async function dispatchMessages(req, res, payload, metrics) {
     metrics.outputTokens = null;
     metrics.ok = undefined;
     payload.__metrics = metrics;
-    return await handleAcpMessages(req, res, payload);
+    return await handleAcpMessages(req, res, payload, sink);
   }
 
   // 无 tools：直连 Chat 通道
-  await runChatChannel(req, res, payload, { metrics });
+  await runChatChannel(req, res, payload, { metrics, sink });
 }
 
 // ---- 直连 Chat 会话复用状态：conversation_id 续轮（对标 ACP 的空闲会话） ----
@@ -562,7 +546,7 @@ function createToolTagFilter({ onText }) {
   };
 }
 
-async function runChatChannel(req, res, payload, { fallback = false, chatModelMode = '', metrics = null } = {}) {
+async function runChatChannel(req, res, payload, { fallback = false, chatModelMode = '', metrics = null, sink } = {}) {
   // 直连 Chat 通道（Cookie 直连 /chat/completion SSE，工具走 <dsh_tool_call> 文本标签协议）：
   //   - 同对话的后续轮次复用服务端会话：只发增量文本（conversation_id 续轮），不再每轮压平全量历史；
   //   - chatModelMode='expert'/'fast' 时选 Chat 模式模型（带 10040 真实思考块），否则沿用 Work 模型；
@@ -584,53 +568,29 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
   const large = limiter.isLarge(Buffer.byteLength(JSON.stringify(payload || {})));
   const markDelta = () => { if (metrics && metrics.ttftMs === null) metrics.ttftMs = Date.now() - metrics.startedAt; };
 
-  // ---- Anthropic SSE 输出状态（payload.stream 才写） ----
+  // ---- 流式输出交给协议 sink（Anthropic / OpenAI Chat / Responses） ----
   let clientGone = false;
   const abortCtl = new AbortController();
   res.on('close', () => { if (!res.writableEnded) { clientGone = true; abortCtl.abort(); } });
-  let sseStarted = false;
-  let nextIndex = 0;
-  let openType = null;
-  let openIndex = -1;
-  let streamedReal = false;
   let inputEstimate = 1;
-  const startSse = () => {
-    if (sseStarted || !payload.stream) return;
-    sseStarted = true;
-    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });
-    try { res.socket?.setNoDelay?.(true); } catch {}
-    sendSse(res, 'message_start', { type: 'message_start', message: { id: 'msg_' + crypto.randomBytes(8).toString('hex'), type: 'message', role: 'assistant', model: payload.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: inputEstimate, output_tokens: 0 } } });
-  };
-  const closeOpenBlock = () => {
-    if (openType === null) return;
-    sendSse(res, 'content_block_stop', { type: 'content_block_stop', index: openIndex });
-    openType = null;
-  };
-  const ensureBlock = (type) => {
-    if (openType === type) return;
-    closeOpenBlock();
-    openIndex = nextIndex++;
-    openType = type;
-    sendSse(res, 'content_block_start', { type: 'content_block_start', index: openIndex, content_block: type === 'thinking' ? { type: 'thinking', thinking: '' } : { type: 'text', text: '' } });
-  };
+  let streamedReal = false;
   const writable = () => !!payload.stream && !clientGone && !res.writableEnded;
   const pushThought = (d) => {
     if (!writable() || !d) return;
-    startSse();
-    ensureBlock('thinking');
-    sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: openIndex, delta: { type: 'thinking_delta', thinking: d } });
+    sink.start();
+    sink.thinking(d);
   };
   const pushText = (d) => {
     if (!writable() || !d) return;
-    startSse();
-    ensureBlock('text');
-    sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: openIndex, delta: { type: 'text_delta', text: d } });
+    sink.start();
+    sink.text(d);
   };
 
   /** 一次上游尝试：runTask + 流式回调（流式时返回的 filter 里攒着工具标签）。 */
   const attempt = async (slot, e, text, convOpts) => {
     inputEstimate = estimateTokens(text) || 1;
     if (metrics) { metrics.inputEstimate = inputEstimate; metrics.account = `slot-${slot.index}`; }
+    sink.setInputTokens?.(inputEstimate);
     let filter = null;
     let thought = '';
     if (payload.stream) filter = createToolTagFilter({ onText: (t) => pushText(t) });
@@ -650,63 +610,39 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
     return { outcome, filter, thought };
   };
 
-  /** 成功收尾：流式走 SSE 结束序列（标签→tool_use 块）；非流式拼 Anthropic JSON。 */
+  /** 成功收尾：流式走 sink 结束序列（标签→tool_use 块）；非流式交给 sink 输出协议 JSON。 */
   const finishOk = (r) => {
     const outcome = r.outcome;
     const text = String(outcome?.text ?? '');
-    if (metrics) { metrics.ok = true; metrics.outputTokens = estimateTokens(text + r.thought); }
+    const outputEstimate = estimateTokens(text + r.thought);
+    if (metrics) { metrics.ok = true; metrics.outputTokens = outputEstimate; }
     if (payload.stream) {
-      // 必须在任何 content_block_* 之前开流（写 200 头 + message_start）：
-      // 模型直接吐 <dsh_tool_call> 标签而没先流任何 thought/text 时 sseStarted 仍为 false，
-      // 先发 content_block_* 会导致隐式 200（无 content-type）发出、随后 startSse 的 writeHead
-      // 抛 ERR_HTTP_HEADERS_SENT，客户端收到「无 message_start 的 content_block_*」→
-      // Claude Code 直接报 "Message not found"。
-      startSse();
+      // 必须在任何 content_block_* 之前开流（Anthropic 的 message_start 必须先于块事件）
+      sink.start();
+      sink.closeOpen();
       let hasTool = false;
-      const emitToolUse = (b) => {
-        hasTool = true;
-        closeOpenBlock();
-        const idx = nextIndex++;
-        sendSse(res, 'content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'tool_use', id: b.id, name: b.name, input: {} } });
-        sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'input_json_delta', partial_json: JSON.stringify(b.input || {}) } });
-        sendSse(res, 'content_block_stop', { type: 'content_block_stop', index: idx });
-      };
-      closeOpenBlock();
       const tags = r.filter ? r.filter.finish() : [];
       if (tags.length > 0) {
         for (const b of doubaoTextToAnthropicBlocks(tags.join(''))) {
-          if (b.type === 'tool_use') emitToolUse(b);
+          if (b.type === 'tool_use') { hasTool = true; sink.toolUse(b); }
           else if (b.type === 'text' && b.text) pushText(b.text); // 解析失败的标签按正文补发
         }
       }
-      if (!sseStarted) { startSse(); ensureBlock('text'); }
-      closeOpenBlock();
-      sendSse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: hasTool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { input_tokens: inputEstimate, output_tokens: estimateTokens(text + r.thought) } });
-      sendSse(res, 'message_stop', { type: 'message_stop' });
-      res.end();
+      sink.finish({ blocks: [], stopReason: hasTool ? 'tool_use' : 'end_turn', usage: { inputTokens: inputEstimate, outputTokens: outputEstimate } });
       return;
     }
     const blocks = doubaoTextToAnthropicBlocks(text);
     if (r.thought) blocks.unshift({ type: 'thinking', thinking: r.thought, signature: '' });
     const hasTool = blocks.some((b) => b.type === 'tool_use');
-    json(res, 200, {
-      id: 'msg_' + crypto.randomBytes(8).toString('hex'), type: 'message', role: 'assistant', model: payload.model,
-      content: blocks, stop_reason: hasTool ? 'tool_use' : 'end_turn', stop_sequence: null,
-      usage: { input_tokens: inputEstimate, output_tokens: estimateTokens(text + r.thought) },
-    });
+    sink.finish({ blocks, stopReason: hasTool ? 'tool_use' : 'end_turn', usage: { inputTokens: inputEstimate, outputTokens: outputEstimate } });
   };
 
-  /** 流式已开但上游后续失败：跟 ACP 一致，结束这次响应（无法再换号/回退 ACP）。 */
+  /** 流式已开但上游后续失败：交给 sink 收尾（无法再换号/回退 ACP）。 */
   const finishStreamError = (msg) => {
     console.error(`[doubao-proxy] chat 流式中途失败：${String(msg || '').slice(0, 200)}`);
     if (metrics) metrics.ok = false;
-    if (!sseStarted) return;
-    try {
-      closeOpenBlock();
-      sendSse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { input_tokens: inputEstimate, output_tokens: 0 } });
-      sendSse(res, 'message_stop', { type: 'message_stop' });
-      res.end();
-    } catch { /* 连接已断 */ }
+    if (!sink.started) return;
+    try { sink.streamError(String(msg || '')); } catch { /* 连接已断 */ }
   };
 
   for (const slot of chatOrder) {
@@ -747,7 +683,7 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
         }
         chatConversations.delete(hit.id);
         console.error(`[doubao-proxy] chat 续会话失败，改开新会话：${(r1.outcome.errors || []).join('; ').slice(0, 160)}`);
-        if (payload.stream && (streamedReal || sseStarted)) { finishStreamError((r1.outcome.errors || []).join('; ')); return true; }
+        if (payload.stream && (streamedReal || sink.started)) { finishStreamError((r1.outcome.errors || []).join('; ')); return true; }
         // 没吐过内容：落到下面冷开新会话（同槽）
       }
 
@@ -768,7 +704,7 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
         return true;
       }
       chatTried.push(`slot${slot.index}: ${(r2.outcome.errors || []).join('; ').slice(0, 120)}`);
-      if (payload.stream && (streamedReal || sseStarted)) { finishStreamError((r2.outcome.errors || []).join('; ')); return true; }
+      if (payload.stream && (streamedReal || sink.started)) { finishStreamError((r2.outcome.errors || []).join('; ')); return true; }
     } finally {
       lease.release();
     }
@@ -778,7 +714,7 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
   if (fallback) return false; // 直连失败不写响应，交给 ACP 兜底
   if (preferred) { try { if (!res.headersSent) res.setHeader('x-doubao-account', preferred); } catch {} }
   if (metrics) metrics.ok = false;
-  json(res, 502, { type: 'error', error: { type: 'upstream_error', message: chatTried.length ? `所有豆包账号都失败: ${chatTried.join(' | ')}` : 'doubao error' } });
+  sink.error(502, { type: 'upstream_error', message: chatTried.length ? `所有豆包账号都失败: ${chatTried.join(' | ')}` : 'doubao error' });
   return true;
 }
 
@@ -920,6 +856,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   try {
     if (url.pathname === '/v1/messages' && req.method === 'POST') return await handleMessages(req, res);
+    if (url.pathname === '/v1/chat/completions' && req.method === 'POST') return await handleChatCompletions(req, res);
     if (url.pathname === '/v1/models' && req.method === 'GET') return await handleModels(req, res);
     if (url.pathname === '/v1/messages/count_tokens' && req.method === 'POST') {
       let cp = null; try { cp = JSON.parse((await readBody(req)).toString('utf8')); } catch {}
