@@ -246,7 +246,7 @@ async function handleAcpMessages(req, res, payload) {
       if (metrics && metrics.ttftMs === null) metrics.ttftMs = Date.now() - metrics.startedAt;
       startSse();
       ensureBlock('text');
-      sendSse(res, 'content_block_delta', { index: openIndex, delta: { type: 'text_delta', text: d } });
+      sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: openIndex, delta: { type: 'text_delta', text: d } });
       streamedText += d;
     },
   };
@@ -317,6 +317,9 @@ async function handleAcpMessages(req, res, payload) {
     } finally {
       lease.release();
     }
+  }
+  if (!outcome) {
+    outcome = { type: 'error', message: tried.length ? `所有豆包账号都被限额跳过: ${tried.join(' | ')}` : 'doubao ACP error' };
   }
   if (clientGone) { stopHeartbeat(); return; }
   stopHeartbeat();
