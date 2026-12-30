@@ -166,11 +166,11 @@ async function handleAcpMessages(req, res, payload) {
   let clientGone = false;
   req.on('close', () => { clientGone = true; });
 
-  const toolsJson = JSON.stringify(payload.tools || []);
-  const guide = buildToolGuide(toBridgeTools(payload.tools || []));
+  const guide = buildToolGuide(payload.tools || []);
   const promptText = payload.__acpPrompt || '';
   // 豆包 ACP 不回传 token 用量：按请求/响应文本做本地估算，至少让客户端有数可显。
-  const inputEstimate = estimateTokens(promptText + guide + toolsJson) || 1;
+  // 用实际注入的 schema 体积（核心工具）估算，而非全量 tools。
+  const inputEstimate = estimateTokens(promptText + guide + JSON.stringify(toBridgeTools(payload.tools || []))) || 1;
 
   let nextIndex = 0;   // 下一个可用 content block 下标
   let openType = null; // 当前打开的块类型：'thinking' | 'text' | null
@@ -179,7 +179,8 @@ async function handleAcpMessages(req, res, payload) {
   let streamedText = '';
   let streamedThought = '';
 
-  // 流式响应头延迟到「第一次要写内容」时才发：这样上游在开流前报错（如上下文超长）还能返回 400。
+  // 收到请求会立刻发一条 thinking 占位（见 baseTask 下方 pushThought 调用），所以 200 头通常已发出；
+  // 之后才出现的上下文超长错误改走 SSE 的 error 事件（见 outcome 错误分支），不再回 HTTP 400。
   const startSse = () => {
     if (sseStarted || !payload.stream) return;
     sseStarted = true;
@@ -200,6 +201,17 @@ async function handleAcpMessages(req, res, payload) {
     sendSse(res, 'content_block_start', { type: 'content_block_start', index: openIndex, content_block: type === 'thinking' ? { type: 'thinking', thinking: '' } : { type: 'text', text: '' } });
   };
 
+  // 模型真实吐出的内容是否已流出（用于判断出错时还能不能换账号重来 / 回 400）。
+  // 和 sseStarted 不同：开流占位（「已接收请求」thinking）不算真实内容。
+  let streamedReal = false;
+  const pushThought = (d) => {
+    if (!payload.stream || clientGone || !d) return;
+    startSse();
+    ensureBlock('thinking');
+    sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: openIndex, delta: { type: 'thinking_delta', thinking: d } });
+    streamedThought += d;
+  };
+
   const baseTask = {
     prompt: promptText,
     model: String(payload.model || ''),
@@ -210,14 +222,13 @@ async function handleAcpMessages(req, res, payload) {
     system: payload.system,
     messages: payload.messages || [],
     onThought: (d) => {
-      if (!payload.stream || clientGone || !d) return;
-      startSse();
-      ensureBlock('thinking');
-      sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: openIndex, delta: { type: 'thinking_delta', thinking: d } });
-      streamedThought += d;
+      if (!d) return;
+      streamedReal = true;
+      pushThought(d);
     },
     onText: (d) => {
       if (!payload.stream || clientGone || !d) return;
+      streamedReal = true;
       startSse();
       ensureBlock('text');
       sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: openIndex, delta: { type: 'text_delta', text: d } });
@@ -230,6 +241,14 @@ async function handleAcpMessages(req, res, payload) {
   const resuming = !!(lastMsg && Array.isArray(lastMsg.content) && lastMsg.content.some((b) => b && b.type === 'tool_result'));
   const preferred = String(req.headers['x-doubao-account'] || '').trim();
   const candidates = resuming ? [{ key: '', env: undefined }] : await acpAccountCandidates(preferred);
+
+  // 账号头必须先于 SSE 开流设置（占位 thinking 会把 headersSent 置真，之后再 setHeader 就不生效了）
+  try { if (!res.headersSent && candidates[0]) res.setHeader('x-doubao-account', candidates[0].key || 'default'); } catch {}
+
+  // ACP Task 通道的 CLI 不发 agent_thought_chunk（探针证实），不主动发点什么的话客户端
+  // 整段等待期间（数秒到几十秒）看不到任何反馈。收到请求先塞一条 thinking 占位，
+  // 之后 acp-runner 会把 CLI 的 tool-activity 进度也以 thinking 文本转发进来。
+  if (payload.stream && !clientGone) pushThought('\n⏳ 豆包 Task 已接收请求，正在处理…\n');
   const tried = [];
   let outcome = null;
   let usedKey = '';
@@ -245,8 +264,8 @@ async function handleAcpMessages(req, res, payload) {
     if (out?.type !== 'error') break;
     const failKey = out?.accountKey || acct.key || '';
     const msg = String(out.message || '');
-    // 上下文超长交给客户端压缩后重试；已经流式输出过内容的请求也不能再换账号重来
-    if (isTooLong(msg) || /模型拒绝/.test(msg) || sseStarted) break;
+    // 上下文超长交给客户端压缩后重试；已经流出过真实内容的请求也不能再换账号重来
+    if (isTooLong(msg) || /模型拒绝/.test(msg) || streamedReal) break;
     if (failKey) markCooldown(failKey, 60 * 1000);
     clearAccountBalanceCache(failKey);
     tried.push(`${failKey || 'default'}: ${msg.slice(0, 160)}`);
@@ -262,6 +281,16 @@ async function handleAcpMessages(req, res, payload) {
     if (isTooLong(msg)) {
       const m = `prompt is too long: ${msg.slice(0, 200)}`;
       try { fs.appendFileSync(path.join(__dirname, '..', 'logs', 'pool-errors.log'), new Date().toISOString() + ' [doubao] toollong ' + m + '\n'); } catch {}
+      if (sseStarted) {
+        // 占位 thinking 已经开流（200 头已发），400 已发不出去：用 SSE 的 error 事件告知，
+        // SDK 会把它当 APIError 抛出，Claude Code 仍按 "prompt is too long" 触发压缩重试。
+        try {
+          closeOpenBlock();
+          sendSse(res, 'error', { type: 'error', error: { type: 'invalid_request_error', message: m } });
+          res.end();
+        } catch { /* 连接已断 */ }
+        return;
+      }
       return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: m } });
     }
     const errMsg = tried.length > 0 ? `所有豆包账号都失败: ${tried.join(' | ')}` : (msg || 'doubao ACP error');
@@ -327,8 +356,12 @@ async function handleMessages(req, res) {
     // 豆包上游按字符卡上限（≈262144）：超过时从最旧的消息开始丢弃历史，而不是回 400 逼 Claude Code 整段压缩。
     // 预算还要扣掉工具引导语、MCP 工具 schema，以及豆包 CLI 自身的 system prompt 等不可控开销。
     const toolsJson = JSON.stringify(payload.tools || []);
-    const guide = buildToolGuide(toBridgeTools(payload.tools || []));
-    const charBudget = Math.max(8000, DOUBAO_INPUT_CHAR_LIMIT - DOUBAO_CLI_OVERHEAD_RESERVE - guide.length - toolsJson.length);
+    const guide = buildToolGuide(payload.tools || []);
+    // 实际注入豆包的只有核心工具 schema（toBridgeTools 按 CORE_MCP_TOOLS 过滤），其余工具降级为
+    // guide 里的文本清单——预算要按「真实注入量」算，否则会把 ~188k 的全量 tools 当开销，
+    // 把历史预算错误压到 ~57k。
+    const injectedToolsJson = JSON.stringify(toBridgeTools(payload.tools || []));
+    const charBudget = Math.max(8000, DOUBAO_INPUT_CHAR_LIMIT - DOUBAO_CLI_OVERHEAD_RESERVE - guide.length - injectedToolsJson.length);
     const built = buildAcpPrompt(payload, { maxChars: charBudget });
     payload.__acpPrompt = built.prompt;
     if (built.truncated) {

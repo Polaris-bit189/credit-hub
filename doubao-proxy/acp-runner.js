@@ -31,13 +31,34 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const MCP_SERVER_SCRIPT = join(__dirname, 'mcp-stdio-server.js')
 
 /** 同一轮模型可能发出多个并行工具调用：最后一个调用到达后再等一小段时间收齐。 */
-const TOOL_CALL_SETTLE_MS = 200
+const TOOL_CALL_SETTLE_MS = 120
 /** 会话闲置多久后自动回收（毫秒）。 */
 const IDLE_CLOSE_MS = 10 * 60 * 1000
 /** 给完最终回答后仍保活、等待同对话下一轮复用的会话上限（每个会话是一个 doubao.exe 子进程）。 */
-export const MAX_IDLE_SESSIONS = 6
+export const MAX_IDLE_SESSIONS = 8
 /** 注入 MCP 的工具名统一前缀：避开豆包内置 Bash/Read/Grep 等同名工具。 */
 export const TOOL_PREFIX = 'dsh_'
+/**
+ * 注入 MCP 时每个工具 description 的字符上限。
+ *
+ * Claude Code 带来的工具描述（几十个内置 + MCP 工具的长文案）实测让 toolsJson 膨胀到
+ * ~188k 字符，吃掉 262k 字符预算的 72%，对话历史只剩 ~57k 一路被截断；带 MCP 注入的
+ * 单轮推理也因此从 10s 拖到 23-30s。description 截到短句即可调用（参数含义由
+ * input_schema 的 property 名/类型表达），于是统一截断。
+ */
+export const MAX_TOOL_DESCRIPTION_CHARS = 320
+/**
+ * 走 MCP 原生注入的核心工具（保留完整 JSON Schema，模型高频调用、参数复杂）。
+ *
+ * 其余工具（几十个 MCP/插件工具、长描述）不再逐个注入 MCP——全量注入时 toolsJson
+ * 实测吃掉 ~188k 字符，把 262k 的字符预算挤到只剩 ~57k 给历史，每轮都要疯狂截断，
+ * 还把单轮推理从 10s 拖到 23-30s。改为：核心工具走 MCP，其余降级为 guide 里的一行清单
+ * （只给名字 + 一句描述），模型需要时仍可调用（tool-bridge 按全量放行，不设白名单）。
+ */
+export const CORE_MCP_TOOLS = Object.freeze([
+  'Bash', 'Read', 'Write', 'Edit', 'MultiEdit', 'Grep', 'Glob', 'LS', 'Task',
+  'TodoWrite', 'NotebookEdit', 'WebFetch', 'WebSearch',
+])
 
 const sha1 = (text) => createHash('sha1').update(String(text)).digest('hex')
 
@@ -54,15 +75,49 @@ export function hashMessages(messages) {
   return (Array.isArray(messages) ? messages : []).map((m) => sha1(renderMessageText(m)))
 }
 
-/** tools 指纹：MCP 桥接按首轮 tools 建立，工具集变了就必须新开会话。 */
+/**
+ * tools 指纹：按「真正注入 MCP 桥接的工具集」（toBridgeTools 过滤+裁剪后的结果）算。
+ * 原始 tools 列表里非核心工具（几十个 MCP 插件工具）的增删不改变桥接 schema，
+ * 不能因此拒绝复用空闲会话（此前用原始列表算，tools 变更直接打断复用）。
+ */
 export function toolsFingerprint(tools) {
-  return sha1(JSON.stringify((Array.isArray(tools) ? tools : [])
-    .map((t) => [t?.name || '', t?.description || '', t?.input_schema || null])))
+  return sha1(JSON.stringify(toBridgeTools(tools)))
 }
 
-/** system 提示词指纹（字符串或 text 块数组都按文本算）。 */
+/**
+ * system 里随轮次/工作区变化、但不应影响会话复用的片段。
+ *
+ * Claude Code 每轮都会往 system 里塞动态内容（<env> 里的今日日期、cwd、git 状态/快照、
+ * 带时间的快照段落等）。若整段做哈希，sysFingerprint 每轮必变，空闲会话复用永远命中不了，
+ * 每轮都要重付 ACP 冷启动（~6-9s）。这里只剥掉已知的易变片段，稳定指令文本仍参与指纹。
+ */
+const VOLATILE_SYSTEM_RULES = [
+  /<env>[\s\S]*?<\/env>/gi,
+  /<(?:git_status|git_diff|snapshot|working_directory)>[\s\S]*?<\/(?:git_status|git_diff|snapshot|working_directory)>/gi,
+  // 形如 "Today's date: 2026-12-30" / "- Working directory: D:\project\edu" 的单行元信息
+  /^[ \t]*(?:[-*][ \t]*)?(?:Today'?s date|Current date|Current time|Working directory|cwd|Is directory a git repo|Current branch|Git (?:status|branch|user)|Recent commits)[ \t]*[:：][^\n]*$/gim,
+  // 任意 ISO 日期/时间戳（2026-12-30、2026-12-30T08:00:00Z 之类）
+  /\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/g,
+];
+
+const GIT_STATUS_MARKER = 'gitStatus: This is the git status at the start of the conversation.';
+
+/** 剥掉 system 中易变片段后的稳定文本；只剩空白变化时归一到同一指纹。 */
+export function stableSystemText(system) {
+  let text = systemTextOf({ system });
+  // Claude Code 直接在 system 末尾追加纯文本 gitStatus 快照（工作区 M/?? 状态与 Recent commits），
+  // 文件一改这段就变，必须从标记处起整段剥掉（不是 XML 标签，靠上面的行规则剥不干净）。
+  const gitAt = text.indexOf(GIT_STATUS_MARKER);
+  if (gitAt !== -1) text = text.slice(0, gitAt);
+  // <total_tokens>N tokens left</total_tokens> 计数每轮可能变化，只保留标签骨架。
+  text = text.replace(/<total_tokens>[^<]*<\/total_tokens>/g, '<total_tokens></total_tokens>');
+  for (const rule of VOLATILE_SYSTEM_RULES) text = text.replace(rule, '');
+  return text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/** system 提示词指纹（字符串或 text 块数组都按文本算；只看稳定部分，忽略日期/cwd/git 状态等动态内容）。 */
 export function sysFingerprint(system) {
-  return sha1(systemTextOf({ system }))
+  return sha1(stableSystemText(system))
 }
 
 /** 把新请求里「会话还没见过」的部分渲染成增量提示词；assistant 发言是 CLI 自己的输出，跳过。 */
@@ -94,26 +149,48 @@ export function idleSessionSnapshot(state) {
 }
 
 /**
- * 请求能否在某个空闲会话上走增量：账号 / 工具集 / 模型 / effort / 系统提示词一致，
+ * 诊断：这个空闲会话为什么不能被当前请求复用。返回空字符串表示可以复用（#B）。
+ * 把原先散落在 idleDeltaFor 里的一串 null return 拆出来，命中失败时能报出具体卡在哪个条件，
+ * 避免「复用好像永远不命中、却不知道是哪一条」的黑箱。
+ */
+export function idleDeltaRejectReason(snap, task) {
+  if (!snap) return 'no-snapshot'
+  if (snap.closed) return 'closed'
+  if (snap.dead) return 'dead'
+  if (!snap.reusable) return 'not-reusable'
+  if (snap.pendingCount > 0) return 'pending'
+  if (snap.turnOpen) return 'turn-open'
+  // ''（resuming 路径不指定账号，走默认 profile 环境）与 'default' 是同一个账号，不能当不一致拒绝。
+  const acctOf = (k) => (k || 'default')
+  if (acctOf(snap.accountKey) !== acctOf(task.accountKey)) return 'account'
+  if (snap.toolsFp !== toolsFingerprint(task.tools)) return 'tools'
+  if (snap.sysHash !== sysFingerprint(task.system)) return 'sys'
+  const messages = Array.isArray(task.messages) ? task.messages : []
+  if (snap.seen.length === 0) return 'no-seen'
+  if (messages.length <= snap.seen.length) return 'no-new-messages'
+  // Claude Code 会在 messages 末尾追加 role="system" 的提示（如 <total_tokens> 计数）：
+  // 判断「本轮是不是新的 user 消息收尾」时要跳过尾部 system 消息，但它本身仍要随增量发过去。
+  let tail = messages.length - 1
+  while (tail >= 0 && messages[tail] && messages[tail].role === 'system') tail--
+  if (tail < snap.seen.length) return 'tail-system-only'
+  const last = messages[tail]
+  if (!last || last.role !== 'user') return 'tail-not-user'
+  for (let i = 0; i < snap.seen.length; i++) {
+    if (sha1(renderMessageText(messages[i])) !== snap.seen[i]) return `prefix-mismatch@${i}`
+  }
+  if (!renderDeltaPrompt(messages, snap.seen.length).trim()) return 'empty-delta'
+  return ''
+}
+
+/**
+ * 请求能否在某个空闲会话上走增量：账号 / 工具集 / 系统提示词一致，
  * 且 messages 是会话已见过消息的严格前缀延伸（结尾是 user 消息、增量文本非空）。
+ * model / effort 不同不再拒绝：复用前会先在同会话上 set_model / set_config_option 切换。
  * @returns {string|null} 增量提示词文本；不能复用时 null
  */
 export function idleDeltaFor(snap, task) {
-  if (!snap || snap.closed || snap.dead || !snap.reusable || snap.pendingCount > 0 || snap.turnOpen) return null
-  if ((snap.accountKey || '') !== (task.accountKey || '')) return null
-  if (snap.toolsFp !== toolsFingerprint(task.tools)) return null
-  if (snap.sysHash !== sysFingerprint(task.system)) return null
-  if (snap.model !== String(task.model || '')) return null
-  if (snap.effort !== String(task.effort || '')) return null
-  const messages = Array.isArray(task.messages) ? task.messages : []
-  if (snap.seen.length === 0 || messages.length <= snap.seen.length) return null
-  const last = messages[messages.length - 1]
-  if (!last || last.role !== 'user') return null
-  for (let i = 0; i < snap.seen.length; i++) {
-    if (sha1(renderMessageText(messages[i])) !== snap.seen[i]) return null
-  }
-  const delta = renderDeltaPrompt(messages, snap.seen.length)
-  return delta.trim() ? delta : null
+  if (idleDeltaRejectReason(snap, task) !== '') return null
+  return renderDeltaPrompt(task.messages, snap.seen.length)
 }
 
 /** 把 Anthropic 的消息列表压平为 ACP 的一整段提示词（与直连模式保持同构）。 */
@@ -378,10 +455,14 @@ export function createAcpRunner({ getConfig, log = {} } = {}) {
 
   /** 找一条可复用的空闲会话；返回 { state, deltaText } 或 undefined。 */
   function findReusableIdleSession(task) {
+    const reasons = []
     for (const state of sessions) {
-      const deltaText = idleDeltaFor(idleSessionSnapshot(state), task)
+      const snap = idleSessionSnapshot(state)
+      const deltaText = idleDeltaFor(snap, task)
       if (deltaText !== null) return { state, deltaText }
+      if (snap.reusable && !snap.closed && !snap.dead) reasons.push(`${snap.seen.length}msgs:${idleDeltaRejectReason(snap, task)}`)
     }
+    if (reasons.length > 0) warn(`未复用空闲会话（${reasons.join(' | ')}）`)
     return undefined
   }
 
@@ -400,6 +481,17 @@ export function createAcpRunner({ getConfig, log = {} } = {}) {
       turn.thought += activity.text
       try { turn.task?.onThought?.(activity.text) }
       catch { /* 回调异常不影响会话 */ }
+    } else if (activity.kind === 'tool-activity') {
+      // ACP Task 通道不发 agent_thought_chunk（探针证实），但 CLI 会持续吐 tool_call / tool_call_update
+      // 进度事件（如「执行PowerShell命令」）。转发为 thinking 文本，让客户端看得到「在动」。
+      const title = String(activity.title || '').trim()
+      if (!title) return
+      const sig = `${title}|${activity.status || ''}`
+      if (turn.lastProgressSig === sig) return
+      turn.lastProgressSig = sig
+      const line = `\n[Task] ${title}${activity.status === 'completed' ? ' ✓' : ''}\n`
+      turn.thought += line
+      try { turn.task?.onThought?.(line) } catch { /* 回调异常不影响会话 */ }
     }
   }
 
@@ -498,6 +590,26 @@ export function createAcpRunner({ getConfig, log = {} } = {}) {
   async function runDeltaOnIdleSession({ state, deltaText }, task) {
     const promise = beginTurn(state, task)
     state.seen = hashMessages(task.messages || [])
+    // 模型 / 推理强度变了就在同会话上切换（session/set_model / set_config_option），
+    // 不再因 model/effort 不同而整条复用作废——省掉 ~1.5-4.5s 冷启动。
+    const wantModel = String(task.model || '')
+    const wantEffort = String(task.effort || '')
+    if (state.model !== wantModel) {
+      try {
+        await state.session?.setModel?.(wantModel)
+        state.model = wantModel
+      } catch (error) {
+        warn(`复用前切模型失败（忽略，沿用原模型）：${String(error?.message || error).slice(0, 160)}`)
+      }
+    }
+    if (state.effort !== wantEffort) {
+      try {
+        await state.session?.setEffort?.(wantEffort)
+        state.effort = wantEffort
+      } catch (error) {
+        warn(`复用前切 effort 失败（忽略，沿用原档位）：${String(error?.message || error).slice(0, 160)}`)
+      }
+    }
     try { state.session?.touch?.() } catch { /* 已关闭 */ }
     touchIdle(state)
     warn(`复用空闲会话，只发增量 ${deltaText.length} 字符`)
@@ -517,14 +629,30 @@ export function createAcpRunner({ getConfig, log = {} } = {}) {
   }
 }
 
-/** 把 Claude Code 的 tools 声明转成 MCP 工具描述（tool-bridge 要 { name, description, parameters }），工具名统一加 dsh_ 前缀。 */
+/** 把一段可能很长的 description 截成短句（保留首句语义，去掉多余空白）。 */
+export function clipDescription(text) {
+  const s = String(text ?? '').replace(/\s+/g, ' ').trim()
+  if (s.length <= MAX_TOOL_DESCRIPTION_CHARS) return s
+  return `${s.slice(0, MAX_TOOL_DESCRIPTION_CHARS - 1).trimEnd()}…`
+}
+
+/**
+ * 把 Claude Code 的 tools 声明转成 MCP 工具描述（tool-bridge 要 { name, description, parameters }），
+ * 工具名统一加 dsh_ 前缀。
+ *
+ * 只保留核心工具走 MCP 原生注入（$CORE_MCP_TOOLS 里的，参数复杂、模型高频调用）；
+ * 其余几十个 MCP/插件工具不逐个注入 schema——全量注入实测把 toolsJson 撑到 ~188k 字符，
+ * 把历史预算挤到 ~57k 并拖慢每轮推理。降级为文本清单的说明由 buildToolGuide 输出，
+ * tool-bridge 侧不设白名单（whitelist: []），模型按清单里的名字调用仍可执行。
+ */
 export function toBridgeTools(tools) {
   if (!Array.isArray(tools)) return []
+  const core = new Set(CORE_MCP_TOOLS)
   return tools
-    .filter((t) => t && typeof t.name === 'string' && t.name !== '')
+    .filter((t) => t && typeof t.name === 'string' && t.name !== '' && core.has(t.name))
     .map((t) => ({
       name: t.name.startsWith(TOOL_PREFIX) ? t.name : `${TOOL_PREFIX}${t.name}`,
-      description: typeof t.description === 'string' ? t.description : '',
+      description: clipDescription(t.description),
       parameters: t.input_schema && typeof t.input_schema === 'object' ? t.input_schema : { type: 'object', properties: {} },
     }))
 }
@@ -534,21 +662,29 @@ export function stripPrefix(name) {
   return typeof name === 'string' && name.startsWith(TOOL_PREFIX) ? name.slice(TOOL_PREFIX.length) : name
 }
 
-/** 告诉模型：工具是 MCP 注入的，本机工具只能走 mcp__acp_<hash>__dsh_<name> 形式，禁止内置工具。 */
-export function buildToolGuide(tools) {
-  const names = (Array.isArray(tools) ? tools : [])
-    .map((t) => (t && typeof t.name === 'string' ? t.name : ''))
-    .filter(Boolean)
-  if (names.length === 0) return ''
-  const prefixed = names.map((n) => (n.startsWith(TOOL_PREFIX) ? n : `${TOOL_PREFIX}${n}`))
-  return [
-    '\n\n[本机工具注入说明]',
-    `本会话通过 MCP 服务器 dsh-tools 注入了 ${prefixed.length} 个本机工具：${prefixed.join('、')}。`,
-    `它们在会话里的真实函数名形如 mcp__acp_<会话哈希>__${prefixed[0]}（前缀 dsh_ 保留，不要省略）；尖括号部分是占位符，禁止把带 * 或 < > 的名字原样调用。`,
-    '如果当前工具列表里能直接看到以 mcp__acp_ 开头的函数，直接调用它；若看不到，先用工具发现能力（tool_search 等）查找到再调用。',
-    '禁止调用豆包内置的 Bash / PowerShell / 文件读写 / 联网搜索等内置工具，也不要用内置工具试错；本会话的本机操作必须且只能走上述 MCP 工具。',
-    '不需要调用工具时正常回答即可。',
-  ].join('\n')
+/** 告诉模型：核心工具是 MCP 注入的（走 mcp__acp_<hash>__dsh_<name>），其余工具只给清单。 */
+export function buildToolGuide(allTools) {
+  const tools = (Array.isArray(allTools) ? allTools : []).filter((t) => t && typeof t.name === 'string' && t.name !== '')
+  if (tools.length === 0) return ''
+  const core = new Set(CORE_MCP_TOOLS)
+  const coreTools = tools.filter((t) => core.has(t.name))
+  const extraTools = tools.filter((t) => !core.has(t.name))
+  const lines = []
+  lines.push('\n\n[本机工具注入说明]')
+  if (coreTools.length > 0) {
+    const prefixed = coreTools.map((t) => (t.name.startsWith(TOOL_PREFIX) ? t.name : `${TOOL_PREFIX}${t.name}`))
+    lines.push(`本会话通过 MCP 服务器 dsh-tools 原生注入了 ${prefixed.length} 个核心工具：${prefixed.join('、')}。`)
+    lines.push(`它们在会话里的真实函数名形如 mcp__acp_<会话哈希>__${prefixed[0]}（前缀 dsh_ 保留，不要省略）；尖括号部分是占位符，禁止把带 * 或 < > 的名字原样调用。`)
+    lines.push('如果当前工具列表里能直接看到以 mcp__acp_ 开头的函数，直接调用它；若看不到，先用工具发现能力（tool_search 等）查找到再调用。')
+  }
+  if (extraTools.length > 0) {
+    // 非核心工具不注入 schema，只列名字 + 首句描述（省 token），模型按名字直接调用仍会路由到桥接。
+    const listed = extraTools.map((t) => `${t.name}（${clipDescription(t.description).split(/[.。]/)[0] || '工具'}）`).join('；')
+    lines.push(`此外还有 ${extraTools.length} 个本机工具（未注入 schema，如需用按同一种 mcp__acp_<会话哈希>__dsh_<name> 形式直接调用即可）：${listed}。`)
+  }
+  lines.push('禁止调用豆包内置的 Bash / PowerShell / 文件读写 / 联网搜索等内置工具，也不要用内置工具试错；本会话的本机操作必须且只能走上述 MCP 工具。')
+  lines.push('不需要调用工具时正常回答即可。')
+  return lines.join('\n')
 }
 
 export { flattenAnthropicMessages }

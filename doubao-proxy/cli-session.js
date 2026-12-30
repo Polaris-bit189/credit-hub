@@ -24,7 +24,7 @@ const SESSION_MAGIC = 'DCSW1'
 /** Chromium/Windows 时间戳（1601-01-01 起的微秒）与 Unix 毫秒的偏移。 */
 const CHROME_EPOCH_OFFSET_MS = 11_644_473_600_000
 
-const CACHE_TTL_MS = 30_000
+const CACHE_TTL_MS = 10 * 60 * 1000
 /** @type {Map<string, { at: number, value: any }>} */
 const sessionCache = new Map()
 /** @type {Map<string, { at: number, value: any }>} */
@@ -146,6 +146,8 @@ function queryCliAuthStatus(cliPath, { timeout = 5000, env = process.env } = {})
   if (!cliPath) return undefined
   // 缓存键必须带 profile 环境：多账号 profile 下同一个 exe 会返回不同账号的 auth status
   const cacheKey = [cliPath, env.USERPROFILE || '', env.LOCALAPPDATA || ''].join('|');
+  const cached = authStatusCache.get(cacheKey);
+  if (cached !== undefined && Date.now() - cached.at < CACHE_TTL_MS) return cached.value;
   let output = ''
   try {
     output = execFileSync(cliPath, ['auth', 'status'], {

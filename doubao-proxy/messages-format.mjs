@@ -21,7 +21,7 @@ export function anthropicToAcpPrompt(payload) {
   return buildAcpPrompt(payload, { maxChars: Infinity }).prompt;
 }
 
-const roleLabel = (role) => (role === 'assistant' ? '助手' : '用户');
+const roleLabel = (role) => (role === 'assistant' ? '助手' : role === 'system' ? '系统' : '用户');
 
 /** 把一条 Anthropic 消息渲染成若干块；tool_use / tool_result 记下 id，裁剪时才能成对丢弃 */
 function renderMessage(msg) {
