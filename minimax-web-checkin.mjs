@@ -152,6 +152,23 @@ async function verify(sess) {
   return { today, totalCount: det.length, free, latest }
 }
 
+/** 结束占用 minimax-web-profile 的 Edge 进程（只匹配本 profile，不动用户日常浏览器） */
+async function killProfileEdge() {
+  try {
+    const { execFile } = await import('node:child_process')
+    const ps = "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { $_.CommandLine -like '*minimax-web-profile*' } | ForEach-Object { $_.ProcessId }"
+    const out = await new Promise((res) => {
+      execFile('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true }, (e, stdout) => res(String(stdout || '')))
+    })
+    const pids = out.split(/\s+/).map(x => Number(x)).filter(n => n > 0)
+    for (const pid of pids) { try { process.kill(pid) } catch { } }
+    if (pids.length) {
+      await delay(2000)
+      console.log('  已关闭占用专用配置的 Edge 进程: ' + pids.join(', '))
+    }
+  } catch { /* 忽略 */ }
+}
+
 /* ---------------- 主流程 ---------------- */
 async function main() {
   const sessions = loadSessions().filter(s => !ONLY || String(s.realUserId) === ONLY)
@@ -160,6 +177,9 @@ async function main() {
   const exe = findBrowser()
   if (!exe) { console.error('未找到 Edge / Chrome'); process.exit(1) }
   fs.mkdirSync(PROFILE, { recursive: true })
+  // 关掉正在使用同一 profile 的 Edge（登录窗口可能还开着）：否则新实例会附着到已有进程，
+  // 拿不到 --remote-debugging-port 写出的 DevToolsActivePort，直接超时失败。
+  await killProfileEdge()
   try { fs.rmSync(path.join(PROFILE, 'DevToolsActivePort'), { force: true }) } catch { }
 
   const args = [
