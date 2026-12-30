@@ -826,15 +826,16 @@ function acctRenderExisting(){
   const el=document.getElementById('acctExisting'); if(!el) return;
   if(!acctData){ el.innerHTML=''; return; }
   const rows=[];
+  let errText='';
   const add=(provider,key,title,sub)=>rows.push('<div class="acct-row"><div class="grow"><b>'+esc(title)+'</b>'+(sub?'<span class="muted mono">'+esc(sub)+'</span>':'')+'</div><button class="btn ghost danger" data-rm="'+provider+'" data-key="'+esc(key)+'" data-label="'+esc(title)+'">移除</button></div>');
   if(acctSrc==='minimax') (acctData.minimax||[]).forEach(a=>add('minimax',a.key,a.name||a.uid,a.email||a.uid));
   else if(acctSrc==='loomy') (acctData.loomy||[]).forEach(a=>add('loomy',a.key,a.phone||a.userId,a.userId));
   else if(acctSrc==='workbuddy'){
-    if(acctData.workbuddyError) el.innerHTML='<div class="acct-list"><h3>已有账号</h3><div class="muted">读取失败：'+esc(acctData.workbuddyError)+'</div></div>';
+    if(acctData.workbuddyError) errText='下游 WorkBuddy 不可达：'+acctData.workbuddyError;
     (acctData.workbuddy||[]).forEach(a=>add('workbuddy',a.key,a.name||a.userId,a.email||('#'+a.index)));
   }
   else if(acctSrc==='doubao'){
-    if(acctData.doubaoError) el.innerHTML='<div class="acct-list"><h3>已有账号</h3><div class="muted">读取失败：'+esc(acctData.doubaoError)+'</div></div>';
+    if(acctData.doubaoError) errText='下游豆包反代不可达：'+acctData.doubaoError;
     (acctData.doubao||[]).forEach(s=>{ if(s.loggedIn) add('doubao',s.key,'slot '+s.slot,s.source||''); });
   }
   else if(acctSrc==='ginka'){
@@ -846,7 +847,7 @@ function acctRenderExisting(){
     el.innerHTML='';
     return;
   }
-  el.innerHTML='<div class="acct-list"><h3>已有账号（'+rows.length+'）</h3>'+(rows.length?rows.join(''):'<div class="muted">还没有账号</div>')+'</div>';
+  el.innerHTML='<div class="acct-list"><h3>已有账号（'+rows.length+'）</h3>'+(errText?'<div class="muted">'+esc(errText)+'</div>':'')+(rows.length?rows.join(''):(errText?'':'<div class="muted">还没有账号</div>'))+'</div>';
   el.onclick=(e)=>{
     const b=e.target.closest('[data-rm]'); if(!b) return;
     acctRemove(b.dataset.rm, b.dataset.key, b.dataset.label||'');
