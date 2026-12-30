@@ -1,0 +1,5 @@
+{
+  "listen": "127.0.0.1:8791",
+  "apiKey": "doubao-local-key",
+  "slots": 3
+}
