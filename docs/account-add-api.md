@@ -35,7 +35,7 @@ HTTP 状态码：业务失败一律 200 + `ok:false`（前端直接展示 `error
 {
   "ok": true,
   "minimax": [{ "key": "uid", "uid": "...", "name": "...", "email": "...", "expiresAt": null, "savedAt": "..." }],
-  "loomy": [{ "key": "userId", "userId": "...", "phone": "186****0713", "savedAt": "..." }],
+  "loomy": [{ "key": "userId", "userId": "...", "phone": "138****8000", "savedAt": "..." }],
   "workbuddy": [{ "key": "userId", "index": 0, "userId": "...", "email": "...", "name": "...", "disabled": false }],
   "workbuddyError": "",
   "doubao": [{ "key": "1", "slot": 1, "loggedIn": true, "source": "直连登录", "models": 0 }],
