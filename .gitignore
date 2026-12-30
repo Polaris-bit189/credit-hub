@@ -39,3 +39,5 @@ doubao-auth-*.json
 .vscode/
 .DS_Store
 Thumbs.db
+# 本机 doubao-proxy 配置（模板是 doubao-config.example.json）
+doubao-proxy/doubao-config.json
