@@ -96,31 +96,63 @@ function metadataHeaders(cookie, base) {
   };
 }
 
+function isAbortError(e) {
+  return e?.name === 'AbortError' || e?.code === 'ABORT_ERR';
+}
+
+function abortError() {
+  const e = new Error('aborted');
+  e.name = 'AbortError';
+  return e;
+}
+
+/** 在 signal 超时窗口内读取响应体；即使响应体实现不响应 signal，也会在 abort 时立即失败。 */
+function readWithSignal(startRead, signal) {
+  if (signal?.aborted) return Promise.reject(abortError());
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(abortError());
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+  const read = Promise.resolve().then(startRead);
+  read.catch(() => {}); // abort 先胜出时避免读体后续失败成为未处理拒绝
+  return Promise.race([read, aborted]).finally(() => { signal?.removeEventListener('abort', onAbort); });
+}
+
 async function postMetadata(url, body, { cookie, base, fetchImpl, timeoutMs }) {
   const controller = new AbortController();
   const timer = setTimeout(() => { try { controller.abort(); } catch {} }, timeoutMs);
-  let res;
   try {
-    res = await fetchImpl(url, {
-      method: 'POST', headers: metadataHeaders(cookie, base),
-      body: JSON.stringify(body), redirect: 'manual', signal: controller.signal,
-    });
-  } catch (e) {
-    if (e?.name === 'AbortError' || e?.code === 'ABORT_ERR') throw new QuotaError('官方额度接口请求超时', { code: 'quota_timeout', status: 504 });
-    throw new QuotaError('连接官方额度接口失败', { code: 'quota_network_error', status: 502 });
+    let res;
+    try {
+      res = await fetchImpl(url, {
+        method: 'POST', headers: metadataHeaders(cookie, base),
+        body: JSON.stringify(body), redirect: 'manual', signal: controller.signal,
+      });
+    } catch (e) {
+      if (isAbortError(e)) throw new QuotaError('官方额度接口请求超时', { code: 'quota_timeout', status: 504 });
+      throw new QuotaError('连接官方额度接口失败', { code: 'quota_network_error', status: 502 });
+    }
+    const status = Number(res?.status || 0);
+    if (status >= 300 && status < 400) throw new QuotaError('豆包官方额度接口要求重新登录', { code: 'quota_auth_required', status: 401 });
+    if (status === 401 || status === 403) throw new QuotaError('豆包登录已失效，请重新登录', { code: 'quota_auth_required', status: 401 });
+    if (!status || status >= 400) throw new QuotaError(`官方额度接口返回 HTTP ${status || 0}`, { code: 'quota_upstream_error', status: 502 });
+    let text;
+    try {
+      text = await readWithSignal(() => res.text(), controller.signal);
+    } catch (e) {
+      if (isAbortError(e) || controller.signal.aborted) throw new QuotaError('官方额度接口读取超时', { code: 'quota_timeout', status: 504 });
+      throw new QuotaError('官方额度接口返回了非 JSON 内容', { code: 'quota_invalid_response', status: 502 });
+    }
+    let payload;
+    try { payload = JSON.parse(text); } catch { throw new QuotaError('官方额度接口返回了非 JSON 内容', { code: 'quota_invalid_response', status: 502 }); }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new QuotaError('官方额度接口响应格式异常', { code: 'quota_invalid_response', status: 502 });
+    const code = payload.code ?? payload.error_code ?? payload.status_code;
+    if (code !== undefined && code !== null && String(code) !== '' && Number(code) !== 0) {
+      throw new QuotaError('官方额度接口返回错误', { code: 'quota_upstream_error', status: 502 });
+    }
+    return payload;
   } finally { clearTimeout(timer); }
-  const status = Number(res?.status || 0);
-  if (status >= 300 && status < 400) throw new QuotaError('豆包官方额度接口要求重新登录', { code: 'quota_auth_required', status: 401 });
-  if (status === 401 || status === 403) throw new QuotaError('豆包登录已失效，请重新登录', { code: 'quota_auth_required', status: 401 });
-  if (!status || status >= 400) throw new QuotaError(`官方额度接口返回 HTTP ${status || 0}`, { code: 'quota_upstream_error', status: 502 });
-  let payload;
-  try { payload = JSON.parse(await res.text()); } catch { throw new QuotaError('官方额度接口返回了非 JSON 内容', { code: 'quota_invalid_response', status: 502 }); }
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new QuotaError('官方额度接口响应格式异常', { code: 'quota_invalid_response', status: 502 });
-  const code = payload.code ?? payload.error_code ?? payload.status_code;
-  if (code !== undefined && code !== null && String(code) !== '' && Number(code) !== 0) {
-    throw new QuotaError('官方额度接口返回错误', { code: 'quota_upstream_error', status: 502 });
-  }
-  return payload;
 }
 
 export async function fetchQuotaView({ cookie, baseUrl = 'https://www.doubao.com', query = '', fetchImpl = (...a) => fetch(...a), timeoutMs = QUOTA_TIMEOUT_MS, now = () => Date.now() } = {}) {

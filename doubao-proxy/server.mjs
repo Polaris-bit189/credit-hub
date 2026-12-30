@@ -1051,9 +1051,16 @@ async function handleAdminModels(req, res, url) {
 
 /** GET /admin/quota[?slot=N]：逐槽汇总官方额度窗口（单槽失败不影响其它槽）。 */
 async function handleAdminQuota(req, res, url) {
-  const only = Number(url.searchParams.get('slot') || 0);
-  const list = only ? slots.filter((s) => s.index === only) : slots;
-  if (only && list.length === 0) return json(res, 400, { error: 'invalid slot' });
+  // 未提供 slot → 全部槽；提供了但非 1..SLOT_COUNT 的整数 → 400 invalid slot
+  const rawSlot = url.searchParams.get('slot');
+  let only = null;
+  if (rawSlot !== null) {
+    if (!/^\d+$/.test(rawSlot)) return json(res, 400, { error: 'invalid slot' });
+    only = Number(rawSlot);
+    if (!Number.isInteger(only) || only < 1 || only > SLOT_COUNT) return json(res, 400, { error: 'invalid slot' });
+  }
+  const list = only === null ? slots : slots.filter((s) => s.index === only);
+  if (only !== null && list.length === 0) return json(res, 400, { error: 'invalid slot' });
   const out = await Promise.all(list.map(async (slot) => {
     let cookie = '';
     try { cookie = await slot.auth.resolveCookie(); } catch { cookie = ''; }

@@ -207,3 +207,77 @@ test('image-upload: 失败分类（登录失效/限流/超时/传输拒绝/commi
   const u6 = createImageUploader({ fetchImpl: stageFetch({}), maxBytes: 1 });
   await expectError(() => u6.upload({ cookie: 'sessionid=x', image: { data: PNG, mimeType: 'image/png', filename: 'a.png' } }), 'image_too_large');
 });
+
+async function settleWithin(promise, ms) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise.then((value) => ({ state: 'fulfilled', value }), (error) => ({ state: 'rejected', error })),
+      new Promise((resolve) => { timer = setTimeout(() => resolve({ state: 'pending' }), ms); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
+test('image-upload: resolveImageSource 响应体挂起时受 timeoutMs 约束，读体失败归为 image_download_failed', async () => {
+  const hanging = await settleWithin(resolveImageSource({ type: 'url', url: 'https://example.com/hang.png' }, {
+    timeoutMs: 30,
+    fetchImpl: async () => ({
+      ok: true, status: 200,
+      headers: { get: (k) => (String(k).toLowerCase() === 'content-type' ? 'image/png' : null) },
+      arrayBuffer: () => new Promise(() => {}),
+    }),
+  }), 1000);
+  assert.notEqual(hanging.state, 'pending', '响应体挂起必须受 timeoutMs 约束');
+  assert.equal(hanging.state, 'rejected');
+  assert.ok(hanging.error instanceof ImageUploadError);
+  assert.equal(hanging.error.code, 'image_timeout');
+  assert.equal(hanging.error.status, 504);
+
+  await assert.rejects(resolveImageSource({ type: 'url', url: 'https://example.com/a.png' }, {
+    fetchImpl: async () => ({
+      ok: true, status: 200,
+      headers: { get: () => 'image/png' },
+      arrayBuffer: async () => { throw new TypeError('terminated'); },
+    }),
+  }), (e) => {
+    assert.ok(e instanceof ImageUploadError);
+    assert.equal(e.code, 'image_download_failed');
+    assert.equal(e.status, 502);
+    return true;
+  });
+});
+
+test('image-upload: createImageUploader 响应体挂起受 timeoutMs 约束，读体失败保持 image_upload_failed', async () => {
+  const uploader = createImageUploader({
+    timeoutMs: 30,
+    fetchImpl: async () => ({
+      ok: true, status: 200,
+      headers: { get: (k) => (String(k).toLowerCase() === 'content-type' ? 'application/json' : null) },
+      text: () => new Promise(() => {}),
+    }),
+  });
+  const hanging = await settleWithin(uploader.upload({
+    cookie: 'sessionid=x', image: { data: PNG, mimeType: 'image/png', filename: 'a.png' },
+  }), 1000);
+  assert.notEqual(hanging.state, 'pending', '响应体挂起必须受 timeoutMs 约束');
+  assert.equal(hanging.state, 'rejected');
+  assert.ok(hanging.error instanceof ImageUploadError);
+  assert.equal(hanging.error.code, 'image_timeout');
+  assert.equal(hanging.error.status, 504);
+
+  const brokenUploader = createImageUploader({
+    fetchImpl: async () => ({
+      ok: true, status: 200,
+      headers: { get: () => 'application/json' },
+      text: async () => { throw new TypeError('terminated'); },
+    }),
+  });
+  await assert.rejects(brokenUploader.upload({
+    cookie: 'sessionid=x', image: { data: PNG, mimeType: 'image/png', filename: 'a.png' },
+  }), (e) => {
+    assert.ok(e instanceof ImageUploadError);
+    assert.equal(e.code, 'image_upload_failed');
+    assert.equal(e.status, 502);
+    return true;
+  });
+});

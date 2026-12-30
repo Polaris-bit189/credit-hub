@@ -190,3 +190,41 @@ test('checkin.mjs: DOUBAO_PROXY_DATA/DOUBAO_PROXY_CONFIG 隔离下不读宿主�
     for (const s of parsed.slots) assert.equal(s.state, 'no_login');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+async function settleWithin(promise, ms) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise.then((value) => ({ state: 'fulfilled', value }), (error) => ({ state: 'rejected', error })),
+      new Promise((resolve) => { timer = setTimeout(() => resolve({ state: 'pending' }), ms); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
+test('quota: fetchQuotaView 响应体挂起受 timeoutMs 约束返回 quota_timeout/504，非超时读体失败保持 quota_invalid_response', async () => {
+  const hanging = await settleWithin(fetchQuotaView({
+    cookie: 'sessionid=x', timeoutMs: 30,
+    fetchImpl: async () => ({
+      ok: true, status: 200, headers: { get: () => 'application/json' },
+      text: () => new Promise(() => {}),
+    }),
+  }), 1000);
+  assert.notEqual(hanging.state, 'pending', '响应体挂起必须受 timeoutMs 约束');
+  assert.equal(hanging.state, 'rejected');
+  assert.ok(hanging.error instanceof QuotaError);
+  assert.equal(hanging.error.code, 'quota_timeout');
+  assert.equal(hanging.error.status, 504);
+
+  await assert.rejects(fetchQuotaView({
+    cookie: 'sessionid=x',
+    fetchImpl: async () => ({
+      ok: true, status: 200, headers: { get: () => 'application/json' },
+      text: async () => { throw new TypeError('terminated'); },
+    }),
+  }), (e) => {
+    assert.ok(e instanceof QuotaError);
+    assert.equal(e.code, 'quota_invalid_response');
+    assert.equal(e.status, 502);
+    return true;
+  });
+});

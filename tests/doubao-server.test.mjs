@@ -416,3 +416,17 @@ test('GET /admin/benefits 默认未启用 → 404；无 key → 401', async () =
   const r = await fetch(`http://127.0.0.1:${PORT}/admin/benefits`, { headers: { 'x-api-key': 'doubao-local-key' } });
   assert.equal(r.status, 404);
 });
+
+test('GET /admin/quota 非法 slot 参数（0/abc/空串）→ 400 invalid slot；合法 slot 仅返回该槽', async () => {
+  for (const q of ['slot=0', 'slot=abc', 'slot=']) {
+    const r = await fetch(`http://127.0.0.1:${PORT}/admin/quota?${q}`, { headers: { 'x-api-key': 'doubao-local-key' } });
+    assert.equal(r.status, 400, q);
+    const j = await r.json();
+    assert.deepEqual(j, { error: 'invalid slot' }, q);
+  }
+  const ok = await fetch(`http://127.0.0.1:${PORT}/admin/quota?slot=2`, { headers: { 'x-api-key': 'doubao-local-key' } });
+  assert.equal(ok.status, 200);
+  const jOk = await ok.json();
+  assert.equal(jOk.slots.length, 1);
+  assert.equal(jOk.slots[0].slot, 2);
+});

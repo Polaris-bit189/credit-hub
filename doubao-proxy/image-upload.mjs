@@ -142,6 +142,29 @@ function cookieValue(cookie, name) {
   return '';
 }
 
+function isAbortError(e) {
+  return e?.name === 'AbortError' || e?.code === 'ABORT_ERR';
+}
+
+function abortError() {
+  const e = new Error('aborted');
+  e.name = 'AbortError';
+  return e;
+}
+
+/** 在 signal 超时窗口内读取响应体；即使响应体实现不响应 signal，也会在 abort 时立即失败。 */
+function readWithSignal(startRead, signal) {
+  if (signal?.aborted) return Promise.reject(abortError());
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(abortError());
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+  const read = Promise.resolve().then(startRead);
+  read.catch(() => {}); // abort 先胜出时避免读体后续失败成为未处理拒绝
+  return Promise.race([read, aborted]).finally(() => { signal?.removeEventListener('abort', onAbort); });
+}
+
 export async function resolveImageSource(source, { fetchImpl = (...a) => fetch(...a), timeoutMs = 20000, maxBytes = MAX_IMAGE_BYTES } = {}) {
   if (!source || typeof source !== 'object') throw new ImageUploadError('不支持的图片 source', { code: 'invalid_image_input', status: 400, stage: 'input' });
   if (source.type === 'base64') {
@@ -157,20 +180,28 @@ export async function resolveImageSource(source, { fetchImpl = (...a) => fetch(.
   }
   const controller = new AbortController();
   const timer = setTimeout(() => { try { controller.abort(); } catch {} }, timeoutMs);
-  let res;
   try {
-    res = await fetchImpl(url, { method: 'GET', redirect: 'follow', signal: controller.signal });
-  } catch (e) {
-    if (e?.name === 'AbortError' || e?.code === 'ABORT_ERR') throw new ImageUploadError('图片下载超时', { code: 'image_timeout', status: 504, stage: 'download' });
-    throw new ImageUploadError('图片下载失败', { code: 'image_download_failed', status: 502, stage: 'download' });
+    let res;
+    try {
+      res = await fetchImpl(url, { method: 'GET', redirect: 'follow', signal: controller.signal });
+    } catch (e) {
+      if (isAbortError(e)) throw new ImageUploadError('图片下载超时', { code: 'image_timeout', status: 504, stage: 'download' });
+      throw new ImageUploadError('图片下载失败', { code: 'image_download_failed', status: 502, stage: 'download' });
+    }
+    const status = Number(res?.status || 0);
+    if (!res?.ok) throw new ImageUploadError(`图片下载失败（HTTP ${status}）`, { code: 'image_download_failed', status: 502, stage: 'download' });
+    let buf;
+    try {
+      buf = Buffer.from(await readWithSignal(() => res.arrayBuffer(), controller.signal));
+    } catch (e) {
+      if (isAbortError(e) || controller.signal.aborted) throw new ImageUploadError('图片下载超时', { code: 'image_timeout', status: 504, stage: 'download' });
+      throw new ImageUploadError('图片下载失败', { code: 'image_download_failed', status: 502, stage: 'download' });
+    }
+    if (buf.length > maxBytes) throw new ImageUploadError('图片超过大小上限', { code: 'image_too_large', status: 413, stage: 'download' });
+    const ct = String(res.headers?.get?.('content-type') || '').split(';')[0].trim().toLowerCase();
+    const mime = IMAGE_MIME_TYPES.includes(ct) ? ct : sniffMime(buf);
+    return validateImageBytes({ data: buf, mimeType: mime, maxBytes });
   } finally { clearTimeout(timer); }
-  const status = Number(res?.status || 0);
-  if (!res?.ok) throw new ImageUploadError(`图片下载失败（HTTP ${status}）`, { code: 'image_download_failed', status: 502, stage: 'download' });
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.length > maxBytes) throw new ImageUploadError('图片超过大小上限', { code: 'image_too_large', status: 413, stage: 'download' });
-  const ct = String(res.headers?.get?.('content-type') || '').split(';')[0].trim().toLowerCase();
-  const mime = IMAGE_MIME_TYPES.includes(ct) ? ct : sniffMime(buf);
-  return validateImageBytes({ data: buf, mimeType: mime, maxBytes });
 }
 
 export function createImageUploader({
@@ -184,10 +215,14 @@ export function createImageUploader({
     const controller = new AbortController();
     const timer = setTimeout(() => { try { controller.abort(); } catch {} }, timeoutMs);
     try {
-      return await fetchImpl(url, { ...init, signal: controller.signal });
-    } catch (e) {
-      if (e?.name === 'AbortError' || e?.code === 'ABORT_ERR') throw new ImageUploadError('豆包图片上传超时', { code: 'image_timeout', status: 504, stage });
-      throw new ImageUploadError('豆包图片接口连接失败', { code: 'image_upload_failed', status: 502, stage });
+      let res;
+      try {
+        res = await fetchImpl(url, { ...init, signal: controller.signal });
+      } catch (e) {
+        if (isAbortError(e)) throw new ImageUploadError('豆包图片上传超时', { code: 'image_timeout', status: 504, stage });
+        throw new ImageUploadError('豆包图片接口连接失败', { code: 'image_upload_failed', status: 502, stage });
+      }
+      return await parseUploadResponse(res, stage, controller.signal);
     } finally { clearTimeout(timer); }
   }
   function classifyStatus(status, stage) {
@@ -198,11 +233,16 @@ export function createImageUploader({
     if (status === 429) return new ImageUploadError('豆包图片上传被限流', { code: 'image_rate_limited', status: 502, stage });
     return new ImageUploadError(`豆包图片接口返回 HTTP ${status}`, { code: 'image_upload_failed', status: 502, stage });
   }
-  async function parseUploadResponse(res, stage) {
+  async function parseUploadResponse(res, stage, signal) {
     const status = Number(res?.status || 0);
     if (!res?.ok) throw classifyStatus(status, stage);
     let text = '';
-    try { text = await res.text(); } catch { throw new ImageUploadError(`豆包图片 ${stage} 读取失败`, { code: 'image_upload_failed', status: 502, stage }); }
+    try {
+      text = await readWithSignal(() => res.text(), signal);
+    } catch (e) {
+      if (isAbortError(e) || signal?.aborted) throw new ImageUploadError('豆包图片上传超时', { code: 'image_timeout', status: 504, stage });
+      throw new ImageUploadError(`豆包图片 ${stage} 读取失败`, { code: 'image_upload_failed', status: 502, stage });
+    }
     let body;
     try { body = JSON.parse(text); } catch { throw new ImageUploadError(`豆包图片 ${stage} 返回了非 JSON`, { code: 'image_upload_failed', status: 502, stage }); }
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ImageUploadError(`豆包图片 ${stage} 响应格式异常`, { code: 'image_upload_failed', status: 502, stage });
@@ -225,8 +265,7 @@ export function createImageUploader({
       ...(csrf ? { 'x-tt-passport-csrf-token': csrf } : {}),
     };
     async function apiPost(path, payload, stage) {
-      const res = await request(`${base}${path}${qs}`, { method: 'POST', headers: apiHeaders, body: JSON.stringify(payload) }, stage);
-      const body = await parseUploadResponse(res, stage);
+      const body = await request(`${base}${path}${qs}`, { method: 'POST', headers: apiHeaders, body: JSON.stringify(payload) }, stage);
       const data = body.data;
       if (!data || typeof data !== 'object' || Array.isArray(data)) throw new ImageUploadError('豆包图片接口没有返回资源数据', { code: 'image_upload_failed', status: 502, stage });
       return data;
@@ -248,10 +287,9 @@ export function createImageUploader({
       FileSize: String(normalized.data.length), FileExtension: ext,
       s: crypto.randomBytes(6).toString('hex'), device_platform: 'web',
     };
-    const applyRes = await request(`${imagexBase}/?${imagexQuery(applyParams)}`, {
+    const applied = await request(`${imagexBase}/?${imagexQuery(applyParams)}`, {
       method: 'GET', headers: signImagexRequest({ method: 'GET', params: applyParams, credentials, now: now() }),
     }, 'apply');
-    const applied = await parseUploadResponse(applyRes, 'apply');
     let uri, sessionKey, uploadAuth, uploadBase;
     try {
       const address = applied.Result.UploadAddress;
@@ -266,7 +304,7 @@ export function createImageUploader({
       throw new ImageUploadError('豆包返回的图片上传地址不完整', { code: 'image_upload_failed', status: 502, stage: 'apply' });
     }
     const encodedUri = uri.split('/').map(encodeURIComponent).join('/');
-    const transferRes = await request(`${uploadBase}/upload/v1/${encodedUri}`, {
+    const transferred = await request(`${uploadBase}/upload/v1/${encodedUri}`, {
       method: 'POST',
       headers: {
         Authorization: uploadAuth,
@@ -275,7 +313,6 @@ export function createImageUploader({
       },
       body: normalized.data,
     }, 'transfer');
-    const transferred = await parseUploadResponse(transferRes, 'transfer');
     if (!['0', '2000'].includes(String(transferred.code ?? 2000))) {
       throw new ImageUploadError('豆包图片上传被拒绝', { code: 'image_transfer_failed', status: 502, stage: 'transfer' });
     }
@@ -283,8 +320,7 @@ export function createImageUploader({
     const commitBody = Buffer.from(JSON.stringify({ SessionKey: sessionKey }), 'utf8');
     const signed = signImagexRequest({ method: 'POST', params: commitParams, credentials, body: commitBody, now: now() });
     signed['Content-Type'] = 'application/json';
-    const commitRes = await request(`${imagexBase}/?${imagexQuery(commitParams)}`, { method: 'POST', headers: signed, body: commitBody }, 'commit');
-    const committed = await parseUploadResponse(commitRes, 'commit');
+    const committed = await request(`${imagexBase}/?${imagexQuery(commitParams)}`, { method: 'POST', headers: signed, body: commitBody }, 'commit');
     const results = committed?.Result?.Results;
     if (!Array.isArray(results) || results.length === 0 || results.some((item) => !item || item.UriStatus !== 2000)) {
       throw new ImageUploadError('豆包图片提交未被接受', { code: 'image_commit_failed', status: 502, stage: 'commit' });
