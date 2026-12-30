@@ -126,3 +126,92 @@ test('parseActionBarModels: menu_conf_v2 结构', () => {
   assert.equal(models[1].id, 'm2');
   assert.equal(models[1].name, 'Kimi');
 });
+
+test('createStreamParser: 收集 conversation_id / section_id / messageIndex', () => {
+  const p = createStreamParser();
+  p.handleData(JSON.stringify({ ack_client_meta: { conversation_id: 'c1', section_id: 's1' }, query_list: [{ message_index: 1 }] }), 'SSE_ACK');
+  p.handleData(JSON.stringify({ message: { index_in_conv: 2 } }), 'FULL_MSG_NOTIFY');
+  p.handleData(JSON.stringify({ meta: { index_in_conv: 5, conversation_id: 'c1' } }), 'STREAM_MSG_NOTIFY');
+  const info = p.finish();
+  assert.equal(info.conversationId, 'c1');
+  assert.equal(info.sectionId, 's1');
+  assert.equal(info.messageIndex, 5);
+});
+
+test('buildCompletionPayload: 续轮字段（conversation）', () => {
+  const model = { id: '3', itemId: '3', modelItemKey: '3', modeId: '1' };
+  const gen = (pre) => { let n = 0; return () => `${pre}0000-0000-0000-00000000000${n++}`; };
+  const first = buildCompletionPayload({ text: 'hi', model, effort: 'high', device: { deviceId: '1' }, now: 1, uuid: gen('00000000-'), workspace: 'D:/w', localConversationId: 'cli-aaaaaaaaaaaaaaaa' });
+  assert.equal(first.client_meta.local_conversation_id, 'cli-aaaaaaaaaaaaaaaa');
+  assert.equal(first.option.unique_key, 'cli-aaaaaaaaaaaaaaaa');
+  assert.equal(first.option.need_create_conversation, true);
+  assert.ok(first.ext.sub_conv_firstmet_type);
+  assert.ok(first.option.conversation_init_ext);
+
+  const cont = buildCompletionPayload({
+    text: 'delta', model, effort: 'high', device: { deviceId: '1' }, now: 1, uuid: gen('11111111-'), workspace: 'D:/w',
+    localConversationId: 'cli-aaaaaaaaaaaaaaaa',
+    conversation: { conversationId: '999', sectionId: '888', lastMessageIndex: 7 },
+  });
+  assert.equal(cont.client_meta.conversation_id, '999');
+  assert.equal(cont.client_meta.last_section_id, '888');
+  assert.equal(cont.client_meta.last_message_index, 7);
+  assert.equal(cont.client_meta.local_conversation_id, 'cli-aaaaaaaaaaaaaaaa');
+  assert.equal(cont.option.need_create_conversation, false);
+  assert.notEqual(cont.option.unique_key, first.option.unique_key);
+  assert.ok(String(cont.option.unique_key).startsWith('cli-'));
+  assert.equal(cont.ext.sub_conv_firstmet_type, undefined);
+  assert.equal(cont.ext.conversation_init_ext, undefined);
+  assert.equal(cont.option.conversation_init_ext, undefined);
+});
+
+test('parseActionBarModels: 并入 Chat 模式（agent_mode=2）Fast/Expert 模型', () => {
+  const payload = {
+    data: {
+      entry_list: [{
+        action_type: 11,
+        active_switch_conf: {
+          use_menu_conf_v2: true,
+          menu_conf_v2: {
+            use_mode_model_list: true,
+            mode_list: {
+              item_list: [
+                {
+                  mode_id: '1', agent_mode: 2, default_model: { item_id: '0', model_item_key: '0' },
+                  model_list: {
+                    item_list: [
+                      { item_id: '0', model_item_key: '0', name: 'Fast', reasoning_effort_config: { option_list: [{ level: 3 }, { level: 4 }, { level: 5 }], default_level: 3 } },
+                      { item_id: '3', model_item_key: '3', name: 'Expert', reasoning_effort_config: { option_list: [{ level: 3 }, { level: 4 }, { level: 5 }], default_level: 4 } },
+                    ],
+                  },
+                },
+                {
+                  mode_id: '3', agent_mode: 1, default_model: { item_id: '9', model_item_key: '9' },
+                  model_list: {
+                    item_list: [
+                      { item_id: '9', model_item_key: '9', name: 'Auto' },
+                      { item_id: '10001', model_item_key: 'person-deepseek-v4-1-flash-261017', name: 'DeepSeek V4.1 Flash' },
+                    ],
+                  },
+                },
+              ],
+            },
+            default_select_model_by_mode_id: { '3': { item_id: '9', model_item_key: '9' } },
+          },
+        },
+      }],
+    },
+  };
+  const models = parseActionBarModels(payload);
+  const work = models.filter((m) => Number(m.agentMode) !== 2);
+  const chat = models.filter((m) => Number(m.agentMode) === 2);
+  assert.equal(work.length, 2);
+  assert.equal(work[0].isDefault, true);
+  assert.equal(chat.length, 2);
+  assert.deepEqual(chat.map((m) => m.name), ['Fast', 'Expert']);
+  assert.ok(chat.every((m) => m.isDefault === false));
+  assert.equal(chat[1].modeId, '1');
+  assert.equal(chat[1].id, '3');
+  assert.deepEqual(chat[1].efforts, ['low', 'medium', 'high']);
+  assert.equal(chat[1].defaultEffort, 'medium');
+});

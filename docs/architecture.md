@@ -402,3 +402,53 @@ pool.mjs 同理支持 `CREDIT_HUB_DATA`（默认源码目录）隔离 `logs/` �
   该文件 12 项；全量 `node --test tests/*.test.mjs` 241 项全绿。
 - **线上验证**：8799 重启后手动 `POST /admin/selfcheck {}` → `verdict=ready`、`repair.status=diagnosed`、`needsHuman=true`（max_tokens 3000 后不再 parse_failed）；
   `/ui` 自修区正常渲染「最近诊断：已诊断 · 需人工处理（…）」「今日诊断 1/2 · 配置批准 0/3」。
+
+## 21. 豆包直连 Chat 会话复用 + 真流式 + Chat 模式 Expert（2026-12-30）
+
+- 背景：§13 之后带 tools 走 ACP（无真实 thinking，仅占位进度）。探针发现 `/chat/completion` 按 `conversation_id` 在服务端维护历史：
+  首轮 `need_create_conversation=true` 后从 `SSE_ACK`/`FULL_MSG_NOTIFY`/`STREAM_MSG_NOTIFY` 拿到 `conversation_id / section_id / index_in_conv`；
+  续轮带这三项 + `need_create_conversation=false`、只发新增的非 assistant 文本即可，服务端记得之前内容（实测「记住 7391」→ 下轮答对）。
+  **`unique_key` 必须每轮新生成**（沿用上一轮的会回放上一轮的缓存流，204ms 返回同一个 question_id/msgid）。且 `parseActionBarModels`
+  此前只取 Work 模式（mode_id=3，21 个模型，无 10040 思考块）；Chat 模式（mode_id=1，agent_mode=2，Fast id=0 / Expert id=3）
+  才带 `block_type=10040` 真思考块且照样吃 `<dsh_tool_call>` 标签协议。
+- `direct-api.js`：
+  - `buildCompletionPayload` 新增 `localConversationId` / `conversation` 参数：续轮填 `client_meta.conversation_id/last_section_id/last_message_index`、
+    `need_create_conversation:false`、新 `unique_key`、去掉 `sub_conv_firstmet_type`/`conversation_init_ext`（收进 `messageExt`/`option`）。
+  - `createStreamParser` 额外收集 `sectionId` / `messageIndex`（`finish()` 返回；`STREAM_MSG_NOTIFY.meta.index_in_conv` 与 `SSE_ACK.query_list[0].message_index` 取最大）。
+  - `chatStream` / `runTask` 透传续轮参数并把 `conversation` 元数据带回归调用方；`runTask` 返回 `conversation: streamInfo`。
+  - **ReplyFinish 早收尾**：`SSE_REPLY_END end_type=3` 后上游有时还要挂 ~60s 才 EOF（Work 模型实测 6s 出完正文、62s 才断）。
+    `chatStream` 见到 end_type=3 就 `reader.cancel()` 并正常收尾；`followAsync:true` 可关掉（默认提前收尾）。
+  - `parseActionBarModels` 把 Chat 模式（`agent_mode===2`）的模型并入目录（`isDefault=false`、冲突 id 跳过），带 `agentMode:2`。
+- `chat-reuse.mjs`（新增）：`chatToolsFingerprint` / `chatSnapshot` / `chatReuseRejectReason`（账号、工具、system 指纹、模型 id、effort、
+  `messages` 严格前缀延伸且以 user 结尾，尾部 `role:system` 提醒跳过但随增量发）/ `chatDeltaFor` / `newChatConversation` / `nextChatConversation`
+  （`CHAT_IDLE_MS=10min`、`MAX_CHAT_CONVERSATIONS=16`）。
+- `messages-format.mjs`：`anthropicToDoubaoPrompt` 的字符预算现在先扣 framing/system/工具段（`doubaoToolSections` 共用同一份文本）；
+  新增 `renderChatDelta`（续轮只渲染新增的非 assistant 消息，格式与全量渲染逐字一致）；导出 `TOOL_PROTOCOL_TEXT`。
+- `server.mjs`：
+  - `runChatChannel` 重写：进程内 `chatConversations` Map（TTL/LRU），同对话续轮只发增量（命中失败删状态改开新会话）；
+    冷开生成 `localConversationId`；真流式：`onThought`/`onText` 一到达就写 Anthropic SSE（thinking/text 块自适应切换），
+    `<dsh_tool_call>` 标签用 `createToolTagFilter` 拦下不外流、收尾统一转 `tool_use` 块；`chatTimeoutMs`（默认 300s）；
+    流式中途失败只能结束响应（跟 ACP 一致），未开流失败才能换号/回落 ACP。
+  - `handleMessages`：带 tools 时 `cfg.chatTools`（或 `DOUBAO_CHAT_TOOLS`）= `expert`/`fast` → 先走 Chat 模式模型（`pickChatModeModel`
+    按 `agentMode=2` 挑 Expert/Fast），失败且未写响应再回落 ACP；未配置仍走 ACP（旧行为）。
+  - 本地 `doubao-config.json` 加 `chatTools: "expert"`、`chatTimeoutMs: 300000`（模板同步）。
+- 测试：`tests/doubao-chat-reuse.test.mjs`(5)、`tests/doubao-messages-budget.test.mjs`(3)、`tests/doubao-direct-replyfinish.test.mjs`(2)、
+  `tests/doubao-direct-api.test.mjs` 增 3 项（parser 元数据 / 续轮字段 / Chat 模型并入）；全量 262 项全绿。
+- 实测（8791，2026-12-30）：带 tools 的 Chat Expert 首轮 4.5–7s 出 thinking+tool_use，续轮 tool_result 3.6–4.2s 命中服务端会话
+  （日志 `200 chat(reuse 22字)`）；无 tools 的 Work 模型新会话仍可能 62s（上游 `end_type=3` 有时 1s 到、有时 62s 才到，客户端无法更早收尾）。
+  风险：Chat Expert 的上下文上限/会话 TTL 未系统验证；ACP 保留为回退。
+
+### 21.1 「Message not found」根因与修复（2026-12-30）
+
+- Claude Code 报 `API Error: Message not found` 的根因：`runChatChannel` 的 `finishOk` 在模型直接吐
+  `<dsh_tool_call>` 标签、此前没有任何 thought/text 增量（`sseStarted=false`）时，先 `emitToolUse` 发出
+  `content_block_start/delta/stop`——Node 隐式写出 200（无 content-type），随后 `startSse()` 的
+  `writeHead` 抛 `ERR_HTTP_HEADERS_SENT` 被顶层 catch 吞掉。客户端只收到「无 `message_start` 的
+  `content_block_*`」，Claude Code 流式解析器在 `content_block_stop` 时因缺 message 对象直接抛
+  `Message not found`（`isApiErrorMessage`）。修复：`finishOk` 的 streaming 分支第一行先 `startSse()`。
+  实测（8791）：带 tools 只出 tool_use 的响应现在为 `message_start → content_block_start/delta/stop →
+  message_delta → message_stop`，Content-Type 正确为 `text/event-stream`。
+- 同时修 `handleAcpMessages` 的断开检测：`req.on('close')` 在请求体读完（readBody 之后）就会触发，
+  把 `clientGone` 误判为 true（对 `connection: close` 等客户端尤其明显），导致占位 thinking / 心跳 /
+  流式写入全被跳过、甚至不 `res.end()`。改为 `res.on('close', () => { if (!res.writableEnded) { clientGone = true; stopHeartbeat(); } })`。
+- 全量 `node --test tests/*.test.mjs` 262 项全绿；8791 已重启加载修复（重启后复测 SSE 顺序正常）。

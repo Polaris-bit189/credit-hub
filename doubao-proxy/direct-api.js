@@ -399,7 +399,26 @@ export function parseActionBarModels(payload) {
     }
     if (defaultModel === undefined) defaultModel = models[0]
     if (defaultModel !== undefined) defaultModel.isDefault = true
-    return models
+
+    // Chat 模式（agent_mode=2）的模型（Fast/Expert）：不走 ACP Task，但直连 Chat 可用且带
+    // 10040 真实思考块；一并并入目录（agentMode=2 供带 tools 的 Chat 通道挑选）。
+    // isDefault 保持 Work 模式的默认模型不变；与 Work 模型 id 冲突的条目跳过。
+    const chatMode = modes.find(item => item !== mode && Number(item?.agent_mode) === 2)
+    let chatModels = []
+    if (chatMode !== undefined) {
+      let rawChat
+      if (useModeModelList) rawChat = modes.find(item => sameId(item?.mode_id, chatMode?.mode_id))?.model_list?.item_list
+      if (!Array.isArray(rawChat)) rawChat = menu.model_list?.item_list
+      if (Array.isArray(rawChat)) {
+        const workIds = new Set(models.map(m => m.id))
+        chatModels = rawChat
+          .map(item => modelOptionOf(item, chatMode, { defaultId: undefined, rememberedEffort }))
+          .filter(Boolean)
+          .filter(m => !workIds.has(m.id))
+        for (const m of chatModels) m.isDefault = false
+      }
+    }
+    return [...models, ...chatModels]
   }
 
   const legacyList = Array.isArray(conf.menu_conf?.item_list) ? conf.menu_conf.item_list : []
@@ -415,21 +434,27 @@ export function parseActionBarModels(payload) {
 export const DIRECT_AGENT_MODE = '2'
 
 /**
- * 构造与官方豆包 CLI 2.42.1 `w6` 同形的 /chat/completion 请求体（无状态单轮：
- * 把压平后的整段提示词作为一条用户消息）。agent_mode 固定 Chat `2`，避免服务端云沙箱；
+ * 构造与官方豆包 CLI 2.42.1 `w6` 同形的 /chat/completion 请求体。
+ *
+ * 默认新开一轮会话（把压平后的整段提示词作为一条用户消息）；传 `conversation`
+ * （服务端 conversation_id/section_id/last_message_index）则走**续轮**（§5.2 差异字段：
+ * need_create_conversation=false、只发新增消息文本、unique_key 每轮新生成——沿用上一轮的
+ * unique_key 服务端会回放上一轮的缓存流）。agent_mode 固定 Chat `2`，避免服务端云沙箱；
  * 其余字段——client_meta / option / general_task_param / ext——按 CLI 源码逐字段生成。
  *
  * @param {object} input
- * @param {string} input.text - 完整提示词。
+ * @param {string} input.text - 完整提示词（续轮时是增量文本）。
  * @param {Record<string, any>} [input.model] - 模型条目（parseActionBarModels 的产物或 { id }）。
- * @param {string} [input.effort] - DSH 选定的推理强度名称。
+ * @param {string} [input.effort] - 选定的推理强度名称。
  * @param {{ deviceId?: string, fp?: string }} [input.device] - 设备参数。
  * @param {number} [input.now] - 时间戳（测试用）。
  * @param {() => string} [input.uuid] - id 生成器（测试用）。
  * @param {string} [input.workspace] - general_task_param 里的工作目录（默认 process.cwd()）。
  * @param {number} [input.sandboxAuthType] - CLI permission → sandbox_auth_type（默认 0 ask_always）。
+ * @param {string} [input.localConversationId] - 指定本地会话 id（首轮传固定值以便后续续轮引回）。
+ * @param {{ conversationId: string, sectionId?: string, lastMessageIndex?: number }} [input.conversation] - 续轮的服务端会话。
  */
-export function buildCompletionPayload({ text, model, effort, device = {}, now = Date.now(), uuid = randomUUID, workspace = '', sandboxAuthType = 0 } = {}) {
+export function buildCompletionPayload({ text, model, effort, device = {}, now = Date.now(), uuid = randomUUID, workspace = '', sandboxAuthType = 0, localConversationId: localConversationIdIn = '', conversation = undefined } = {}) {
   const item = model ?? {}
   const itemId = item.itemId !== undefined && item.itemId !== null && String(item.itemId) !== '' ? String(item.itemId) : ''
   const modelItemKey = item.modelItemKey !== undefined && item.modelItemKey !== null && String(item.modelItemKey) !== ''
@@ -444,8 +469,13 @@ export function buildCompletionPayload({ text, model, effort, device = {}, now =
   const hostInfo = buildCliPlatformInfo()
   const workspaceDir = typeof workspace === 'string' && workspace.trim() !== '' ? workspace : process.cwd()
   const permission = Number.isFinite(Number(sandboxAuthType)) ? Number(sandboxAuthType) : 0
-  // 与官方 CLI 一致：local_conversation_id 与 unique_key 使用同一个本地 sessionId；两个 UUID 独立生成。
-  const localConversationId = `cli-${uuid().replace(/-/g, '').slice(0, 16)}`
+  // 与官方 CLI 一致：首轮 local_conversation_id 与 unique_key 使用同一个本地 sessionId；
+  // 续轮 local_conversation_id 沿用，unique_key 每轮新生成（沿用旧 key 服务端会回放上一轮的缓存流）。
+  const isContinuation = !!(conversation && typeof conversation === 'object' && String(conversation.conversationId ?? '') !== '')
+  const localConversationId = typeof localConversationIdIn === 'string' && localConversationIdIn !== ''
+    ? localConversationIdIn
+    : `cli-${uuid().replace(/-/g, '').slice(0, 16)}`
+  const uniqueKey = isContinuation ? `cli-${uuid().replace(/-/g, '').slice(0, 16)}` : localConversationId
   const localMessageId = uuid()
   const blockId = uuid()
 
@@ -493,8 +523,8 @@ export function buildCompletionPayload({ text, model, effort, device = {}, now =
     ...(modelItemKey !== '' ? { model_item_key: modelItemKey, model_extra_params: JSON.stringify(extraParams) } : {}),
     ...(effortNum !== undefined ? { reasoning_effort: String(effortNum) } : {}),
     general_task_param: generalTaskParamJson,
-    sub_conv_firstmet_type: '1',
-    conversation_init_ext: JSON.stringify(conversationInitExt),
+    // 续轮（§5.2）不再生成 sub_conv_firstmet_type / conversation_init_ext
+    ...(isContinuation ? {} : { sub_conv_firstmet_type: '1', conversation_init_ext: JSON.stringify(conversationInitExt) }),
   }
   // 顶层 ext = 消息 ext 过滤掉模型相关键（与 CLI w6 的过滤集合一致）。
   const extFilteredKeys = new Set([
@@ -527,10 +557,10 @@ export function buildCompletionPayload({ text, model, effort, device = {}, now =
     is_select_text: false,
     resend_for_regen: false,
     scene_type: 0,
-    unique_key: localConversationId,
+    unique_key: uniqueKey,
     start_seq: 0,
-    need_create_conversation: true,
-    conversation_init_ext: conversationInitExt,
+    need_create_conversation: !isContinuation,
+    ...(isContinuation ? {} : { conversation_init_ext: conversationInitExt }),
     regen_query_id: [],
     edit_query_id: [],
     regen_instruction: '',
@@ -563,10 +593,10 @@ export function buildCompletionPayload({ text, model, effort, device = {}, now =
   return {
     client_meta: {
       local_conversation_id: localConversationId,
-      conversation_id: '',
+      conversation_id: isContinuation ? String(conversation.conversationId) : '',
       bot_id: DIRECT_BOT_ID,
-      last_section_id: '',
-      last_message_index: 0,
+      last_section_id: isContinuation ? String(conversation.sectionId ?? '') : '',
+      last_message_index: isContinuation ? (Number(conversation.lastMessageIndex) || 0) : 0,
       local_permissions: [],
     },
     messages: [{
@@ -621,6 +651,14 @@ export function createStreamParser({ onText = () => {}, onThought = () => {}, on
   let thinkingCount = 0
   let inThinking = false
   let conversationId = ''
+  let sectionId = ''
+  let messageIndex = 0
+
+  // 会话复用元数据：SSE_ACK 的 section_id / message_index 与消息快照里的 index_in_conv 取最大。
+  const noteMessageIndex = (value) => {
+    const idx = Number(value)
+    if (Number.isFinite(idx) && idx > messageIndex) messageIndex = idx
+  }
 
   const emit = (delta) => {
     if (typeof delta !== 'string' || delta === '') return
@@ -679,7 +717,16 @@ export function createStreamParser({ onText = () => {}, onThought = () => {}, on
     if (eventName === 'SSE_ACK') {
       const cid = obj?.ack_client_meta?.conversation_id
       if (cid !== undefined && cid !== null && String(cid) !== '' && String(cid) !== '0') conversationId = String(cid)
+      const sid = obj?.ack_client_meta?.section_id
+      if (sid !== undefined && sid !== null && String(sid) !== '' && String(sid) !== '0') sectionId = String(sid)
+      const q = Array.isArray(obj?.query_list) ? obj.query_list[0] : undefined
+      if (q) noteMessageIndex(q.message_index)
       return
+    }
+    if (eventName === 'FULL_MSG_NOTIFY') {
+      noteMessageIndex(obj?.message?.index_in_conv)
+    } else if (eventName === 'STREAM_MSG_NOTIFY') {
+      noteMessageIndex(obj?.meta?.index_in_conv ?? obj?.message?.index_in_conv)
     }
     const errorCodeRaw = obj.error_code ?? obj.error?.code
     const errorCodeNum = errorCodeRaw === undefined || errorCodeRaw === null || errorCodeRaw === '' ? 0 : Number(errorCodeRaw)
@@ -728,10 +775,16 @@ export function createStreamParser({ onText = () => {}, onThought = () => {}, on
     },
     handleData,
     finish() {
-      return { conversationId, thinkingCount }
+      return { conversationId, sectionId, messageIndex, thinkingCount }
     },
     get conversationId() {
       return conversationId
+    },
+    get sectionId() {
+      return sectionId
+    },
+    get messageIndex() {
+      return messageIndex
     },
   }
 }
@@ -893,8 +946,10 @@ export function createDirectClient({
    * @param {(delta: string) => void} [options.onText]
    * @param {(delta: string) => void} [options.onThought]
    * @param {(text: string) => void} [options.onProgress]
+   * @param {string} [options.localConversationId] - 指定本地会话 id（首轮固定值，便于后续续轮引回）
+   * @param {{ conversationId: string, sectionId?: string, lastMessageIndex?: number }} [options.conversation] - 续轮的服务端会话
    */
-  async function chatStream({ text, model, effort, cookie, device, signal, onText, onThought, onProgress } = {}) {
+  async function chatStream({ text, model, effort, cookie, device, signal, onText, onThought, onProgress, localConversationId = '', conversation = undefined, followAsync: followAsyncOpt = false } = {}) {
     let useCookie = typeof cookie === 'string' && cookie !== '' ? cookie : ''
     if (useCookie === '') {
       try { useCookie = await auth.resolveCookie() } catch { useCookie = '' }
@@ -905,7 +960,7 @@ export function createDirectClient({
     const dev = device ?? auth.deviceParams()
     const url = `${baseUrl}/chat/completion?${buildChatQueryParams(dev).toString()}`
     const cfg = typeof getConfig === 'function' ? (getConfig() ?? {}) : {}
-    const payload = buildCompletionPayload({ text, model, effort, device: dev, now: now(), workspace: typeof cfg.workspace === 'string' ? cfg.workspace : '' })
+    const payload = buildCompletionPayload({ text, model, effort, device: dev, now: now(), workspace: typeof cfg.workspace === 'string' ? cfg.workspace : '', localConversationId, conversation })
     const response = await fetchImpl(url, {
       method: 'POST',
       headers: chatHeadersFor(useCookie),
@@ -932,7 +987,12 @@ export function createDirectClient({
       throw new DirectApiError(detail, { status: response.status })
     }
     const contentType = String(response.headers?.get?.('content-type') ?? '')
+    // SSE_REPLY_END end_type=3（ReplyFinish）是全部消息落定的终止信号：Work 模型（Task）在它之后
+    // 服务端还要空等 ~60s 才关连接（实测 6s 出完正文、62s 才 EOF）。带 chatModelMode/expert 的长连接
+    // 不能陪等：见到 end_type=3 就 cancel 读流并正常收尾（除非显式 followAsync）。
     const parser = createStreamParser({ onText, onThought, onProgress })
+    let replyFinished = false
+    const followAsync = followAsyncOpt === true;
     /** 把响应头 Retry-After 补给限流类错误，供 runTask 决定额外等待时长。 */
     const enrichRateLimit = (error) => {
       if (retryAfterMs > 0 && error instanceof DirectApiError && error.rateLimited && !(error.retryAfterMs > 0)) {
@@ -941,7 +1001,13 @@ export function createDirectClient({
       return error
     }
     const handleBlock = (block) => {
-      try {
+      try {        // 认出 ReplyFinish 事件：记录后照常把这块交给解析器（end_type=3 不产出文本）
+        if (!followAsync && !replyFinished && /^event:\s*SSE_REPLY_END\b/m.test(block)) {
+          const dataLine = /^data:\s*(.*)$/m.exec(block)?.[1] ?? ''
+          try {
+            if (JSON.parse(dataLine)?.end_type === 3) replyFinished = true
+          } catch { /* 非法 JSON 交给解析器处理 */ }
+        }
         parser.handleBlock(block)
       } catch (error) {
         throw enrichRateLimit(error)
@@ -991,7 +1057,9 @@ export function createDirectClient({
           const rawBlock = buffer.slice(0, match.index)
           buffer = buffer.slice(match.index + match[0].length)
           if (rawBlock.trim() !== '') handleBlock(rawBlock)
+          if (replyFinished) break
         }
+        if (replyFinished) { try { await reader.cancel() } catch { /* 忽略取消失败 */ } break }
       }
       buffer += decoder.decode()
       if (buffer.trim() !== '') handleBlock(buffer)
@@ -1048,7 +1116,7 @@ export function createDirectClient({
         // 只有在这轮尝试还没有输出任何内容（正文或思考）时，限流错误才值得自动重试。
         let emitted = false
         try {
-          await chatStream({
+          const streamInfo = await chatStream({
             text: prompt,
             model,
             effort: task?.effort,
@@ -1065,9 +1133,13 @@ export function createDirectClient({
               task?.onThought?.(delta)
             },
             onProgress: text => task?.onActivity?.({ kind: 'progress', text }),
+            localConversationId: task?.localConversationId || '',
+            conversation: task?.conversation,
+            followAsync: task?.followAsync === true,
           })
           rateLimitCooldownUntil = 0
-          return { ok: true, text: collected, errors: [], code: '', logId: '', aborted: false, timedOut: false }
+          // conversation：本轮拿到的服务端会话元数据（conversationId/sectionId/messageIndex），供下轮续会话
+          return { ok: true, text: collected, errors: [], code: '', logId: '', aborted: false, timedOut: false, conversation: streamInfo || null }
         } catch (error) {
           if (error instanceof DirectApiError && error.rateLimited) {
             const cooldownMs = Math.max(0, Number(rateLimitCooldownMs) || 0)

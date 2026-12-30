@@ -211,9 +211,30 @@ export function trimForCharBudget(payload, maxChars) {
   return { ...payload, messages: msgs.slice(from) };
 }
 
+export const TOOL_PROTOCOL_TEXT = '[工具调用协议]\n需要调用工具时在回复正文里输出标签块 <dsh_tool_call>{"name":"工具名","arguments":{...}}</dsh_tool_call>（一次可多个），客户端执行后返回「工具结果」。' +
+  'name 必须严格来自清单；arguments 必须是符合该工具 parameters 的 JSON 对象；标签内只放 JSON，不要写代码围栏或额外说明；不需要调用工具时正常回答。';
+
+/** 工具段（清单 + 协议 + 可选的首轮强制段）；预算核算与最终拼装共用同一份文本。 */
+function doubaoToolSections(tools, { includeForce = true } = {}) {
+  if (!Array.isArray(tools) || tools.length === 0) return [];
+  const toolList = tools.map((t) => ({ name: t.name, description: (t.description || '').slice(0, 2000), parameters: t.input_schema || { type: 'object', properties: {} } }));
+  const sections = [`[可用工具（JSON Schema）]\n${JSON.stringify(toolList)}`, TOOL_PROTOCOL_TEXT];
+  if (includeForce) sections.push(TOOL_FORCE_FIRST_TURN);
+  return sections;
+}
+
 export function anthropicToDoubaoPrompt(payload, { maxChars = Infinity } = {}) {
   // 豆包上游按字符限（约 262144）：超长时从最旧消息起丢掉历史（而不是回 400）。
-  if (Number.isFinite(maxChars)) payload = trimForCharBudget(payload, maxChars);
+  // 预算先扣掉 framing / system / 工具段这些固定开销（带 tools 时工具清单可占几十到上百 k 字符），
+  // 剩下的才是消息历史的预算；否则工具段 + 历史会超限。
+  if (Number.isFinite(maxChars)) {
+    const sysRaw = systemTextOf(payload);
+    let fixed = HARNESS_FRAMING.length + (sysRaw ? `[系统]\n${sysRaw}`.length : 0) + 200; // 200 ≈ 段间 \n\n 与零头
+    for (const s of doubaoToolSections(payload.tools, { includeForce: true })) fixed += s.length + 2;
+    const msgBudget = Math.max(4000, maxChars - fixed);
+    // trimForCharBudget 内部会再扣 system 与 4000 预留：把这两项加回去，让它只按 msgBudget 裁消息
+    payload = trimForCharBudget(payload, msgBudget + sysRaw.length + 4000);
+  }
   const parts = [];
   parts.push(HARNESS_FRAMING);
   if (payload.system) {
@@ -245,12 +266,31 @@ export function anthropicToDoubaoPrompt(payload, { maxChars = Infinity } = {}) {
     }
   }
   const tools = payload.tools || [];
-  if (tools.length > 0) {
-    const toolList = tools.map((t) => ({ name: t.name, description: (t.description || '').slice(0, 2000), parameters: t.input_schema || { type: 'object', properties: {} } }));
-    parts.push(`[可用工具（JSON Schema）]\n${JSON.stringify(toolList)}`);
-    parts.push(`[工具调用协议]\n需要调用工具时在回复正文里输出标签块 <dsh_tool_call>{"name":"工具名","arguments":{...}}</dsh_tool_call>（一次可多个），客户端执行后返回「工具结果」。` +
-      'name 必须严格来自清单；arguments 必须是符合该工具 parameters 的 JSON 对象；标签内只放 JSON，不要写代码围栏或额外说明；不需要调用工具时正常回答。');
-    if (!sawToolUse) parts.push(TOOL_FORCE_FIRST_TURN);
+  if (tools.length > 0) parts.push(...doubaoToolSections(tools, { includeForce: !sawToolUse }));
+  return parts.join('\n\n');
+}
+
+/**
+ * 直连 Chat 会话续轮的增量文本：assistant 侧内容已在服务端会话历史里，只渲染新增的非 assistant 消息
+ * （role=user 的文本 / tool_result，以及 Claude Code 追加的 role=system 提醒）。
+ * 格式与 anthropicToDoubaoPrompt 对这些消息的渲染逐字一致。
+ */
+export function renderChatDelta(messages, seenCount) {
+  const parts = [];
+  for (const msg of (Array.isArray(messages) ? messages : []).slice(Math.max(0, Number(seenCount) || 0))) {
+    if (!msg || typeof msg !== 'object' || msg.role === 'assistant') continue;
+    const content = msg.content;
+    if (typeof content === 'string') { parts.push(`[用户]\n${content}`); continue; }
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (!block || typeof block !== 'object') continue;
+      if (block.type === 'text') parts.push(`[用户]\n${block.text || ''}`);
+      else if (block.type === 'tool_result') {
+        let t = block.content;
+        if (Array.isArray(t)) t = t.map((x) => x.text || '').join('\n');
+        parts.push(`[工具结果]\n${typeof t === 'string' ? t : JSON.stringify(t)}`);
+      }
+    }
   }
   return parts.join('\n\n');
 }

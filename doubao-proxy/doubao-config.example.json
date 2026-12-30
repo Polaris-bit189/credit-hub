@@ -1,5 +1,7 @@
 {
   "listen": "127.0.0.1:8791",
   "apiKey": "doubao-local-key",
-  "slots": 3
+  "slots": 3,
+  "chatTools": "expert",
+  "chatTimeoutMs": 300000
 }
