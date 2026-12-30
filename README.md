@@ -67,6 +67,14 @@ ANTHROPIC_API_KEY=<config.json 里的 poolApiKey>
 
 改 `config.json` 无需重启（读盘带 mtime 缓存）；写入（页面 / `POST /admin/model`）走 tmp+rename 原子写并校验结构。
 
+### 豆包通道加固（M1）
+
+- **凭证加密**：`doubao-proxy/doubao-auth-<slot>.json` 以 AES-256-GCM 加密落盘（信封 `{"format":"doubao-auth-vault/aes256gcm/v1",...}`），密钥为同目录 `.doubao-vault.key`（32 字节、0600，不入库）；旧明文账号文件首次读取自动迁移。密钥丢失后需删除对应账号文件重新扫码。
+- **参数校验**：`/v1/messages` 对空 `messages`、非法 role/block、缺失 `tool_use_id`/`tool_use.name`、非法 `tools` 定义返回 400（Anthropic 错误形状，带 `error.param`）；`image` 块在 M1 明确报错（M3 接入图片输入）。
+- **限额**：`doubao-config.json` 可选 `limits`（`perSlotConcurrency` / `queueTimeoutMs` / `largeRequestBytes` / `largeRequestBudget` / `largeRequestWindowMs`），每账号并发满员排队、超时跳过该槽，大请求按窗口预算跳过。
+- **用量**：请求收尾写 `<DOUBAO_PROXY_DATA>/usage/doubao-usage-YYYY-MM-DD.jsonl`（北京时间，保留 30 天），`GET /admin/usage?days=7`（`x-api-key`）查看按天/渠道/模型/账号汇总。
+- **模型目录**：`GET /admin/models?refresh=1`（`x-api-key`）返回跨账号合并目录（`slots` / `default_for_slots` / `efforts` / `agentModes`）；`GET /v1/models` 改为聚合已缓存目录。
+
 ## 管理页与账号添加
 
 管理页静态资源在 `web/`：`index.html` + `styles.css` + `app.js`，由 `pool.mjs` 托管在 `/ui`（`/ui/styles.css`、`/ui/app.js`）。

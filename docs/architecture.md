@@ -452,3 +452,12 @@ pool.mjs 同理支持 `CREDIT_HUB_DATA`（默认源码目录）隔离 `logs/` �
   把 `clientGone` 误判为 true（对 `connection: close` 等客户端尤其明显），导致占位 thinking / 心跳 /
   流式写入全被跳过、甚至不 `res.end()`。改为 `res.on('close', () => { if (!res.writableEnded) { clientGone = true; stopHeartbeat(); } })`。
 - 全量 `node --test tests/*.test.mjs` 262 项全绿；8791 已重启加载修复（重启后复测 SSE 顺序正常）。
+
+## 22. 豆包通道 M1：凭证金库 / 用量 / 校验 / 限额 / 目录（2026-12-30）
+
+- `doubao-proxy/vault.mjs`：AES-256-GCM 信封 + `.doubao-vault.key`（0600）；`direct-auth.js` 的 `readAuthState` / `persistDeviceStateSync` / `persistAuthState` 统一走 vault，旧明文自动迁移，`checkin.mjs` 等调用方零改动。
+- `doubao-proxy/usage.mjs`：JSONL 账本（`<DATA_DIR>/usage/doubao-usage-YYYY-MM-DD.jsonl`，北京时间、保留 30 天），`record` / `summary`；`handleMessages` 收尾写一条（`channel/ok/status/model/account/durationMs/ttftMs/inputTokens/outputTokens/reuse/stream`）。
+- `doubao-proxy/validate.mjs`：`/v1/messages` 严格校验（400 带 `error.param`）；未知 block 显式拒绝，`image` 在 M1 报「图片输入尚未支持」；`IGNORED_ANTHROPIC_PARAMS` 原样透传。
+- `doubao-proxy/limits.mjs`：每槽并发（满员排队、`queueTimeoutMs` 超时跳过）+ 大请求滑窗（`largeRequestBytes` 阈值、`largeRequestBudget`/`largeRequestWindowMs`）；`runChatChannel` 按槽、`handleAcpMessages` 按账号 `acquire/release`，跳过的槽记录原因。
+- `doubao-proxy/catalog.mjs`：多槽模型目录按 id 合并（`slots` / `default_for_slots` / `efforts` / `agentModes` / `available`）；`GET /admin/models?refresh=1`、`GET /admin/usage` 为新端点（均需 `x-api-key`）。
+- 测试：`tests/doubao-vault.test.mjs`、`doubao-usage.test.mjs`、`doubao-validate.test.mjs`、`doubao-limits.test.mjs`、`doubao-catalog.test.mjs`，以及 `doubao-server.test.mjs` 追加 4 条端点/校验用例；全量 `node --test "tests/*.test.mjs"` 全绿。
