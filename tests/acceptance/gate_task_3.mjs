@@ -59,7 +59,7 @@ function isValidationError(expectedParam, { messageRe } = {}) {
 test('validate exports supported block set, frozen ignored params list and helper', () => {
   assert.equal(typeof RequestValidationError, 'function');
   assert.ok(ANTHROPIC_SUPPORTED_BLOCKS instanceof Set);
-  assert.deepEqual([...ANTHROPIC_SUPPORTED_BLOCKS].sort(), ['redacted_thinking', 'text', 'thinking', 'tool_result', 'tool_use']);
+  assert.deepEqual([...ANTHROPIC_SUPPORTED_BLOCKS].sort(), ['image', 'redacted_thinking', 'text', 'thinking', 'tool_result', 'tool_use']);
   assert.deepEqual(
     [...IGNORED_ANTHROPIC_PARAMS].sort(),
     ['frequency_penalty', 'metadata', 'presence_penalty', 'service_tier', 'stop_sequences', 'temperature', 'top_k', 'top_p'],

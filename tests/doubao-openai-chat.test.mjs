@@ -49,7 +49,7 @@ test('openai-chat: 校验通过、未知字段/非法结构 400', () => {
   expectInvalid({ ...validBody(), n: 2 }, 'n', 'unsupported_parameter');
   expectInvalid({ ...validBody(), messages: [] }, 'messages');
   expectInvalid({ ...validBody(), messages: [{ role: 'robot', content: 'hi' }] }, 'messages.0.role');
-  expectInvalid({ ...validBody(), messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://x' } }] }] }, 'messages.0.content.0');
+  expectInvalid({ ...validBody(), messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'ftp://x' } }] }] }, 'messages.0.content.0');
   expectInvalid({ ...validBody(), messages: [{ role: 'tool', content: 'x' }] }, 'messages.0.tool_call_id');
   expectInvalid({ ...validBody(), tools: [{ type: 'function', function: { name: 'a b' } }] }, 'tools.0.function.name');
   expectInvalid({ ...validBody(), tool_choice: { type: 'function', function: { name: 'a b' } } }, 'tool_choice');
@@ -70,6 +70,8 @@ test('openai-chat: decode 规范请求（system/reasoning/tool_calls/tool 历史
   assert.deepEqual(c.messages[2], { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'ok' }] });
   assert.equal(c.tools[0].name, 'Bash');
   assert.equal(c.tools[0].input_schema.properties.command.type, 'string');
+  const img = decodeOpenAIChatRequest({ model: 'm', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] }] });
+  assert.deepEqual(img.messages[0].content, [{ type: 'image', source: { type: 'url', url: 'https://example.com/a.png' } }]);
 });
 
 test('openai-chat: 流式 chunk 序列 + usage + [DONE]', () => {

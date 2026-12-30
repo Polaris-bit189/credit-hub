@@ -5,10 +5,10 @@
  * 记入 IGNORED_ANTHROPIC_PARAMS（原样透传、由通道忽略）；未知 content block 类型显式拒绝，
  * 避免静默丢内容；image block 在 M1 明确报「图片输入尚未支持」（M3 接入）。
  */
-import { RequestValidationError } from './core/request.mjs';
+import { RequestValidationError, validateAnthropicImageSource } from './core/request.mjs';
 export { RequestValidationError };
 
-export const ANTHROPIC_SUPPORTED_BLOCKS = new Set(['text', 'thinking', 'redacted_thinking', 'tool_use', 'tool_result']);
+export const ANTHROPIC_SUPPORTED_BLOCKS = new Set(['text', 'thinking', 'redacted_thinking', 'tool_use', 'tool_result', 'image']);
 export const IGNORED_ANTHROPIC_PARAMS = Object.freeze([
   'temperature', 'top_p', 'top_k', 'stop_sequences', 'metadata', 'service_tier', 'frequency_penalty', 'presence_penalty',
 ]);
@@ -31,9 +31,13 @@ function validateBlock(block, msgIndex, blockIndex) {
   const at = `messages.${msgIndex}.content.${blockIndex}`;
   if (!isPlainObject(block)) fail(`${at} 必须是对象`, at);
   if (typeof block.type !== 'string' || block.type === '') fail(`${at}.type 必须是非空字符串`, `${at}.type`);
-  if (block.type === 'image') fail(`不支持 image content block：图片输入尚未支持（${at}）`, `${at}.type`);
   if (!ANTHROPIC_SUPPORTED_BLOCKS.has(block.type)) fail(`不支持的 content block 类型: ${block.type}`, `${at}.type`);
   switch (block.type) {
+    case 'image': {
+      const checked = validateAnthropicImageSource(block.source);
+      if (!checked.ok) fail(checked.message, `${at}.type`);
+      break;
+    }
     case 'text':
       if (typeof block.text !== 'string') fail(`${at}.text 必须是字符串`, `${at}.text`);
       break;

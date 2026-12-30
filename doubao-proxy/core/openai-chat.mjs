@@ -3,7 +3,7 @@
  * 纯逻辑 + 传入 res，不直接调用上游通道。
  */
 import crypto from 'node:crypto';
-import { RequestValidationError, PROTOCOLS, createCanonicalRequest } from './request.mjs';
+import { RequestValidationError, PROTOCOLS, createCanonicalRequest, imageSourceFromUrl } from './request.mjs';
 
 const TOOL_NAME_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 export const OPENAI_CHAT_IGNORED_PARAMS = Object.freeze([
@@ -23,21 +23,40 @@ function isObject(v) {
   return !!v && typeof v === 'object' && !Array.isArray(v);
 }
 
-function textOfParts(content, at) {
-  if (typeof content === 'string') return content;
+function contentBlocksOfParts(content, at, { allowImages = false } = {}) {
+  if (typeof content === 'string') return [{ type: 'text', text: content }];
   if (!Array.isArray(content)) fail(`${at} 必须是字符串或内容块数组`, at);
-  let out = '';
+  const blocks = [];
   content.forEach((part, j) => {
     const p = `${at}.${j}`;
     if (!isObject(part)) fail(`${p} 必须是对象`, p);
-    if (part.type === 'image_url') fail(`不支持 image_url：图片输入尚未支持（${p}）`, p);
+    if (part.type === 'image_url') {
+      if (!allowImages) fail(`不支持 image_url：该角色内容不能包含图片（${p}）`, p);
+      const raw = part.image_url;
+      const url = typeof raw === 'string' ? raw : (isObject(raw) ? raw.url : undefined);
+      if (typeof url !== 'string' || !url) fail(`${p}.image_url.url 必须是非空字符串`, `${p}.image_url`);
+      if (isObject(raw) && raw.detail !== undefined && !['auto', 'low', 'high'].includes(raw.detail)) fail(`${p}.image_url.detail 必须是 auto/low/high`, `${p}.image_url.detail`);
+      const r = imageSourceFromUrl(url);
+      if (!r.ok) fail(r.message, `${p}.image_url`);
+      blocks.push({ type: 'image', source: r.source });
+      return;
+    }
     if (part.type !== 'text' && part.type !== 'input_text' && part.type !== 'output_text') {
       fail(`不支持的内容块类型: ${String(part.type)}`, `${p}.type`);
     }
     if (typeof part.text !== 'string') fail(`${p}.text 必须是字符串`, `${p}.text`);
-    out += part.text;
+    blocks.push({ type: 'text', text: part.text });
   });
-  return out;
+  const merged = [];
+  for (const b of blocks) {
+    if (b.type === 'text' && merged.length > 0 && merged[merged.length - 1].type === 'text') merged[merged.length - 1].text += b.text;
+    else merged.push({ ...b });
+  }
+  return merged.length > 0 ? merged : [{ type: 'text', text: '' }];
+}
+
+function textOfParts(content, at) {
+  return contentBlocksOfParts(content, at, { allowImages: false }).filter((b) => b.type === 'text').map((b) => b.text).join('');
 }
 
 function validateChatMessage(m, at) {
@@ -73,7 +92,7 @@ function validateChatMessage(m, at) {
   }
   // system / developer / user
   if (m.content === undefined || m.content === null) fail(`${at}.content 不能为空`, `${at}.content`);
-  textOfParts(m.content, `${at}.content`);
+  contentBlocksOfParts(m.content, `${at}.content`, { allowImages: m.role === 'user' });
 }
 
 export function validateOpenAIChatRequest(payload) {
@@ -152,8 +171,7 @@ export function decodeOpenAIChatRequest(payload) {
       continue;
     }
     if (m.role === 'user') {
-      const text = textOfParts(m.content, 'messages.content');
-      messages.push({ role: 'user', content: [{ type: 'text', text }] });
+      messages.push({ role: 'user', content: contentBlocksOfParts(m.content, 'messages.content', { allowImages: true }) });
       continue;
     }
     if (m.role === 'tool') {

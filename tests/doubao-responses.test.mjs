@@ -44,7 +44,7 @@ test('responses: 校验白名单/未知字段/输入结构/图片拒绝', () => 
   expectInvalid({ model: 'm', input: 'hi', store: 'yes' }, 'store');
   expectInvalid({ model: 'm', input: 'hi', stream: 1 }, 'stream');
   expectInvalid({ model: 'm', input: [{ role: 'robot', content: 'hi' }] }, 'input.0');
-  expectInvalid({ model: 'm', input: [{ role: 'user', content: [{ type: 'input_image', image_url: 'https://x' }] }] }, 'input.0.content.0');
+  expectInvalid({ model: 'm', input: [{ role: 'user', content: [{ type: 'input_image', image_url: 'ftp://x' }] }] }, 'input.0.content.0');
   expectInvalid({ model: 'm', input: [{ type: 'function_call', call_id: 'c', name: 'Bash' }] }, 'input.0.arguments');
   expectInvalid({ model: 'm', input: [{ type: 'function_call_output', output: 'x' }] }, 'input.0.call_id');
   expectInvalid({ model: 'm', input: 'hi', tools: [{ type: 'function', name: 'a b' }] }, 'tools.0.name');
@@ -79,6 +79,8 @@ test('responses: decode 输入（instructions/system/function_call/function_call
   const c2 = decodeResponsesRequest({ model: 'm1', input: '只回复 OK', include: [] });
   assert.deepEqual(c2.messages, [{ role: 'user', content: [{ type: 'text', text: '只回复 OK' }] }]);
   assert.deepEqual(c2.inputItems, [{ type: 'message', role: 'user', content: '只回复 OK' }]);
+  const img = decodeResponsesRequest({ model: 'm', input: [{ role: 'user', content: [{ type: 'input_image', image_url: 'https://example.com/i.png' }] }] });
+  assert.deepEqual(img.messages[0].content, [{ type: 'image', source: { type: 'url', url: 'https://example.com/i.png' } }]);
 });
 
 test('responses: 流式状态机 response.created → output_item.* → response.completed', () => {

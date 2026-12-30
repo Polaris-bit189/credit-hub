@@ -16,8 +16,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
-import { createDirectAuth } from './direct-auth.js';
-import { createDirectClient, parseActionBarModels, DIRECT_BOT_ID } from './direct-api.js';
+import { createDirectAuth, DIRECT_BASE_URL } from './direct-auth.js';
+import { createDirectClient, parseActionBarModels, DIRECT_BOT_ID, buildQueryParams } from './direct-api.js';
 import { fetchDoubaoCredit } from './credit.js';
 import { createAcpRunner, toBridgeTools, buildToolGuide } from './acp-runner.js';
 import { CHAT_IDLE_MS, MAX_CHAT_CONVERSATIONS, newChatConversation, nextChatConversation, chatSnapshot, chatReuseRejectReason, chatDeltaFor } from './chat-reuse.mjs';
@@ -30,7 +30,8 @@ import { validateAnthropicMessages, protocolErrorBody, RequestValidationError } 
 import { createUsageLog } from './usage.mjs';
 import { createSlotLimiter } from './limits.mjs';
 import { mergeCatalog, modelListPayload } from './catalog.mjs';
-import { decodeAnthropicRequest, createAnthropicSink } from './core/request.mjs';
+import { decodeAnthropicRequest, createAnthropicSink, collectImageBlocks, messagesHaveImages } from './core/request.mjs';
+import { createImageUploader, resolveImageSource, ImageUploadError } from './image-upload.mjs';
 import { finishAcpStreamError, finishChatStreamError } from './core/stream-errors.mjs';
 import { decodeOpenAIChatRequest, createOpenAIChatSink, openaiErrorBody } from './core/openai-chat.mjs';
 import { createResponseStore, responseOwner, ResponseStoreError } from './responses-store.mjs';
@@ -50,6 +51,7 @@ const usageLog = createUsageLog({ dataDir: DATA_DIR });
 const limiter = createSlotLimiter({ config: cfg.limits });
 const responseStore = createResponseStore({ dataDir: DATA_DIR });
 const apiOwner = responseOwner(cfg.apiKey || '');
+const imageUploader = createImageUploader({ baseUrl: DIRECT_BASE_URL });
 const SLOT_COUNT = Math.max(1, Number(cfg.slots) || 2);
 initProfiles(SLOT_COUNT); // 建 cli-profiles/slot-*/ 目录（ACP 多账号用）
 const slots = []; // index 1..SLOT_COUNT
@@ -192,6 +194,14 @@ async function acpAccountCandidates(preferredKey = '') {
 /** 带 tools 的请求走 ACP Task 通道（豆包 CLI，扣积分，MCP 工具注入） */
 async function handleAcpMessages(req, res, payload, sink) {
   const metrics = payload.__metrics || null;
+  if (messagesHaveImages(payload.messages)) {
+    if (metrics) metrics.ok = false;
+    return sink.error(400, {
+      type: 'invalid_request_error',
+      message: 'ACP Task 通道不支持图片输入（请使用无 tools 的直连 Chat，或配置 chatTools 走直连 Chat）',
+      code: 'images_not_supported',
+    });
+  }
   const large = limiter.isLarge(Buffer.byteLength(JSON.stringify(payload || {})));
   let clientGone = false;
   let stopHeartbeat = () => {};
@@ -382,6 +392,23 @@ async function handleAcpMessages(req, res, payload, sink) {
 
 function newMetrics() {
   return { startedAt: Date.now(), ttftMs: null, reuse: false, account: '', channel: 'chat', inputEstimate: null, outputTokens: null, ok: undefined };
+}
+
+/** 按账号把当前请求消息里的图片上传为豆包上游附件（顺序与出现顺序一致）。 */
+async function prepareSlotAttachments(slot, payload) {
+  const blocks = collectImageBlocks(payload.messages);
+  if (blocks.length === 0) return [];
+  const cookie = await slot.auth.resolveCookie();
+  if (!cookie) throw new ImageUploadError('豆包账号未登录，无法上传图片', { code: 'image_login_required', status: 401, stage: 'upload' });
+  const attachments = [];
+  for (const block of blocks) {
+    const image = await resolveImageSource(block.source, { fetchImpl: fetch });
+    const up = await imageUploader.upload({
+      cookie, image, queryParams: buildQueryParams(slot.auth.deviceParams()),
+    });
+    attachments.push(up.attachment);
+  }
+  return attachments;
 }
 
 /** 协议无关的请求收尾：统一异常标记与用量账本记录。 */
@@ -595,6 +622,7 @@ async function handleResponsesCompact(req, res) {
 /** 按 tools 与配置选择通道（原 handleMessages 的通道路由部分，逻辑不变）。 */
 async function dispatchMessages(req, res, payload, metrics, sink) {
   const hasTools = Array.isArray(payload.tools) && payload.tools.length > 0;
+  const hasImages = messagesHaveImages(payload.messages);
   // 带 tools 时走哪条路：cfg.chatTools（或环境变量 DOUBAO_CHAT_TOOLS）= 'expert' | 'fast'
   // → 先走直连 Chat 的 Chat 模式模型（带 10040 真实思考块 + 服务端会话续轮），失败且 ACP 可用再回落 ACP；
   // 未配置（默认）→ 走 ACP Task 通道（长任务可靠、上下文另有截断兜底）。无 tools 的请求恒走直连 Chat。
@@ -602,9 +630,16 @@ async function dispatchMessages(req, res, payload, metrics, sink) {
   const useChatTools = chatToolsMode === 'expert' || chatToolsMode === 'fast';
   if (hasTools) {
     if (useChatTools) {
-      const done = await runChatChannel(req, res, payload, { fallback: acpEnabled, chatModelMode: chatToolsMode, metrics, sink });
+      const done = await runChatChannel(req, res, payload, { fallback: hasImages ? false : acpEnabled, chatModelMode: chatToolsMode, metrics, sink });
       if (done) return;
-      // Chat 失败且尚未写响应（fallback: acpEnabled）：落到下面的 ACP 通道兜底
+      // Chat 失败且尚未写响应（fallback: 非图片且有 ACP）：落到下面的 ACP 通道兜底
+    }
+    // 默认走 ACP Task 通道的带图请求：即使本机未启用 CLI 也交给 ACP 入口明确拒绝，不得静默丢图
+    if (hasImages && !useChatTools) {
+      metrics.channel = 'acp';
+      metrics.account = '';
+      payload.__metrics = metrics;
+      return await handleAcpMessages(req, res, payload, sink);
     }
     if (!acpEnabled) {
       // ACP 不可用且没走 Chat 工具通道：保持旧行为（Work 模型直连 Chat）
@@ -728,6 +763,7 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
   // 直连同样按字符预算裁剪旧历史（豆包上游上限 ~262144 字符），只在冷开新会话时裁剪。
   const chatBudget = Math.max(8000, DOUBAO_INPUT_CHAR_LIMIT - DOUBAO_CLI_OVERHEAD_RESERVE);
   const messages = Array.isArray(payload.messages) ? payload.messages : [];
+  const hasImages = messagesHaveImages(messages);
   const wantModel = String(payload.model || 'auto');
   const preferred = String(req.headers['x-doubao-account'] || '').trim();
   const chatOrder = (balanceOrder && balanceOrder.length > 0)
@@ -761,7 +797,7 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
   };
 
   /** 一次上游尝试：runTask + 流式回调（流式时返回的 filter 里攒着工具标签）。 */
-  const attempt = async (slot, e, text, convOpts) => {
+  const attempt = async (slot, e, text, convOpts, attachments = []) => {
     inputEstimate = estimateTokens(text) || 1;
     if (metrics) { metrics.inputEstimate = inputEstimate; metrics.account = `slot-${slot.index}`; }
     sink.setInputTokens?.(inputEstimate);
@@ -775,6 +811,7 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
         signal: abortCtl.signal,
         conversation: convOpts.conversation,
         localConversationId: convOpts.localConversationId,
+        attachments,
         onThought: (d) => { if (payload.stream) streamedReal = true; if (d) markDelta(); thought += d; pushThought(d); },
         onText: (d) => { if (d) markDelta(); if (payload.stream) streamedReal = true; if (filter) filter.push(d); },
       });
@@ -838,15 +875,30 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
       const effort = String(payload.metadata?.effort || (chatModelMode ? (e.defaultEffort || 'medium') : 'medium'));
       const reqMeta = { accountKey, tools: payload.tools || [], system: payload.system, messages, modelId: String(e.id), effort };
       try { if (!res.headersSent) res.setHeader('x-doubao-account', accountKey); } catch {}
+      let attachments = [];
+      if (hasImages) {
+        try { attachments = await prepareSlotAttachments(slot, payload); }
+        catch (err) {
+          const ie = err instanceof ImageUploadError ? err : new ImageUploadError(String(err?.message || err), { code: 'image_upload_failed', status: 502, stage: 'upload' });
+          if (ie.code === 'invalid_image_input' || ie.code === 'image_too_large') {
+            if (metrics) metrics.ok = false;
+            sink.error(ie.status === 413 ? 413 : 400, { type: 'invalid_request_error', message: ie.message, code: ie.code });
+            return true;
+          }
+          chatTried.push(`slot${slot.index}: 图片处理失败(${ie.code}): ${String(ie.message || '').slice(0, 120)}`);
+          if (metrics) metrics.imageError = { code: ie.code, message: ie.message };
+          continue;
+        }
+      }
 
       // 1) 续会话：同对话已有服务端会话 → 只发增量文本
-      const hit = findChatConversation(reqMeta);
+      const hit = hasImages ? undefined : findChatConversation(reqMeta);
       if (hit) {
         const r1 = await attempt(slot, e, hit.deltaText, {
           effort,
           conversation: { conversationId: hit.state.conversationId, sectionId: hit.state.sectionId, lastMessageIndex: hit.state.messageIndex },
           localConversationId: hit.state.localConversationId,
-        });
+        }, attachments);
         if (r1.outcome.ok) {
           chatConversations.set(hit.id, nextChatConversation(hit.state, { info: r1.outcome.conversation, messages, now: Date.now() }));
           if (metrics) metrics.reuse = true;
@@ -863,10 +915,10 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
       // 2) 冷开新会话：完整压平提示词（按预算裁剪旧历史）
       const prompt = anthropicToDoubaoPrompt(payload, { maxChars: chatBudget });
       const localConversationId = `cli-${crypto.randomBytes(8).toString('hex')}`;
-      const r2 = await attempt(slot, e, prompt, { effort, localConversationId });
+      const r2 = await attempt(slot, e, prompt, { effort, localConversationId }, attachments);
       if (r2.outcome.ok) {
         const info = r2.outcome.conversation;
-        if (info && info.conversationId) {
+        if (!hasImages && info && info.conversationId) {
           const id = `conv_${crypto.randomBytes(6).toString('hex')}`;
           const base = newChatConversation({ id, accountKey, tools: payload.tools || [], system: payload.system, modelId: String(e.id), effort, localConversationId, messages, now: Date.now() });
           chatConversations.set(id, nextChatConversation(base, { info, messages, now: Date.now() }));
@@ -887,7 +939,13 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
   if (fallback) return false; // 直连失败不写响应，交给 ACP 兜底
   if (preferred) { try { if (!res.headersSent) res.setHeader('x-doubao-account', preferred); } catch {} }
   if (metrics) metrics.ok = false;
-  sink.error(502, { type: 'upstream_error', message: chatTried.length ? `所有豆包账号都失败: ${chatTried.join(' | ')}` : 'doubao error' });
+  const imgCode = metrics?.imageError?.code;
+  const imgMsg = metrics?.imageError?.message;
+  sink.error(502, {
+    type: 'upstream_error',
+    message: imgMsg && chatTried.length === 0 ? imgMsg : (chatTried.length ? `所有豆包账号都失败: ${chatTried.join(' | ')}` : 'doubao error'),
+    ...(imgCode ? { code: imgCode } : {}),
+  });
   return true;
 }
 

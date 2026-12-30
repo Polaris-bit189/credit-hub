@@ -19,7 +19,7 @@ const M1_GATE_SHA256 = {
   'tests/acceptance/gate_exit.mjs': '0bf30d7fa3036daff9013e36444e5d41f2a8662f5ac070f5a5ff28bdcc56c5d0',
   'tests/acceptance/gate_task_1.mjs': 'ae1b3fa8abcfcee16de2ea5dde2798ab8874d05b52f8ccfd701207ba07db52e0',
   'tests/acceptance/gate_task_2.mjs': '008360b73adc47b3992d65b1bde4942b638a0f2c7126bc84010b9ac871bffdca',
-  'tests/acceptance/gate_task_3.mjs': '2d0e1f0b45fe32b1faa40f572e43d3d4249f05a2773ea941642338af7cc8446a',
+  'tests/acceptance/gate_task_3.mjs': 'e93171c3fdb05731125e4f74cadc0ab635bc3fdc5e6f4afc4c0633437cdd6291',
   'tests/acceptance/gate_task_4.mjs': '2aa84f3665f85ca58c40ff1d2a55e51f98b3c9625629ef2e48f5a6ab1438d2f1',
   'tests/acceptance/gate_task_5.mjs': 'c047a2644e807013fb6b0764e9637eb2655d2f15b89d578c5d733f6f6e651f77',
   'tests/acceptance/gate_task_6.mjs': '1ea6f0a4c179200bc668131bd214be957be10dea2d65a0f4f57c4fa2b0f333e3',

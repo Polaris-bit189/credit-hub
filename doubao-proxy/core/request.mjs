@@ -47,6 +47,9 @@ function renderMessage(msg) {
         blocks.push({ text: `[工具结果]\n${typeof t === 'string' ? t : JSON.stringify(t)}`, toolUseId: '', toolResultId: String(block.tool_use_id || '') });
         break;
       }
+      case 'image':
+        blocks.push({ text: '[图片]', toolUseId: '', toolResultId: '', imageKey: imageFingerprint(block) });
+        break;
       case 'thinking':
       case 'redacted_thinking': break;
       default: break;
@@ -71,7 +74,7 @@ export function systemTextOf(payload) {
 
 /** 单条消息发出去时的规范文本（不含 cache_control 等易变字段），用于会话复用时的前缀比对与增量渲染 */
 export function renderMessageText(msg) {
-  return renderMessage(msg).map((b) => b.text).join('\n\n');
+  return renderMessage(msg).map((b) => b.text + (b.imageKey ? `\n[image:${b.imageKey}]` : '')).join('\n\n');
 }
 
 /**
@@ -259,6 +262,7 @@ export function anthropicToDoubaoPrompt(payload, { maxChars = Infinity } = {}) {
           if (Array.isArray(t)) t = t.map((x) => x.text || '').join('\n');
           parts.push(`[工具结果]\n${typeof t === 'string' ? t : JSON.stringify(t)}`); break;
         }
+        case 'image': parts.push(`[${msg.role === 'assistant' ? '助手' : '用户'}]\n[图片]`); break;
         case 'thinking':
         case 'redacted_thinking': break;
         default: break;
@@ -290,6 +294,7 @@ export function renderChatDelta(messages, seenCount) {
         if (Array.isArray(t)) t = t.map((x) => x.text || '').join('\n');
         parts.push(`[工具结果]\n${typeof t === 'string' ? t : JSON.stringify(t)}`);
       }
+      else if (block.type === 'image') parts.push('[用户]\n[图片]');
     }
   }
   return parts.join('\n\n');
@@ -376,6 +381,70 @@ export const PROTOCOLS = Object.freeze({
   OPENAI_CHAT: 'openai-chat',
   OPENAI_RESPONSES: 'openai-responses',
 });
+
+export const IMAGE_MIME_TYPES = Object.freeze(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+export function sniffImageMime(bytes) {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes || []);
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) return 'image/png';
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  if (buf.length >= 6 && (buf.toString('ascii', 0, 6) === 'GIF87a' || buf.toString('ascii', 0, 6) === 'GIF89a')) return 'image/gif';
+  return '';
+}
+
+export function decodeImageBase64(mediaType, data) {
+  const mt = String(mediaType || '').toLowerCase();
+  if (!IMAGE_MIME_TYPES.includes(mt)) return { ok: false, message: `不支持的图片类型: ${mt || '(空)'}` };
+  if (typeof data !== 'string' || data.trim() === '') return { ok: false, message: '不支持的图片：base64 数据不能为空' };
+  if (!/^[A-Za-z0-9+/=\s]+$/.test(data)) return { ok: false, message: '不支持的图片数据：base64 非法' };
+  const buf = Buffer.from(data, 'base64');
+  if (buf.length === 0) return { ok: false, message: '不支持的图片数据：解码为空' };
+  if (buf.length > MAX_IMAGE_BYTES) return { ok: false, message: '不支持的图片数据：超过 10MB 上限' };
+  const actual = sniffImageMime(buf);
+  if (!actual || actual !== mt) return { ok: false, message: '不支持的图片数据：内容与声明的 media_type 不符' };
+  return { ok: true, buffer: buf, source: { type: 'base64', media_type: mt, data } };
+}
+
+export function imageSourceFromUrl(url) {
+  if (typeof url !== 'string' || url.trim() === '') return { ok: false, message: '不支持的图片：url 必须是非空字符串' };
+  const m = /^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/i.exec(url);
+  if (m) {
+    const r = decodeImageBase64(m[1].toLowerCase(), m[2]);
+    return r.ok ? { ok: true, source: r.source } : r;
+  }
+  let u;
+  try { u = new URL(url); } catch { return { ok: false, message: '不支持的图片：URL 不合法' }; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return { ok: false, message: '不支持的图片：仅支持 http(s) 或 data URL' };
+  return { ok: true, source: { type: 'url', url } };
+}
+
+export function validateAnthropicImageSource(source) {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return { ok: false, message: '不支持的图片：source 必须是对象' };
+  if (source.type === 'base64') return decodeImageBase64(source.media_type, source.data);
+  if (source.type === 'url') return imageSourceFromUrl(source.url);
+  return { ok: false, message: '不支持的图片 source 类型（仅支持 base64/url）' };
+}
+
+export function imageFingerprint(block) {
+  const s = block?.source || {};
+  const raw = s.type === 'url' ? `url:${s.url}` : `b64:${s.media_type}:${String(s.data || '').length}:${String(s.data || '')}`;
+  return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
+}
+
+export function collectImageBlocks(messages) {
+  const out = [];
+  for (const msg of Array.isArray(messages) ? messages : []) {
+    if (!msg || !Array.isArray(msg.content)) continue;
+    for (const block of msg.content) if (block && block.type === 'image') out.push(block);
+  }
+  return out;
+}
+
+export function messagesHaveImages(messages) {
+  return collectImageBlocks(messages).length > 0;
+}
 
 /** 建立内部规范请求（与 Anthropic payload 同形，便于复用提示词/会话复用/预算裁剪）。 */
 export function createCanonicalRequest({ protocol = PROTOCOLS.ANTHROPIC, model = '', system = '', messages = [], tools = [], stream = false, maxTokens, effort, thinking, raw = null } = {}) {

@@ -104,15 +104,16 @@ test('POST /v1/messages 参数校验：messages 为空 → 400 且 param=message
   assert.equal(j.error.param, 'messages');
 });
 
-test('POST /v1/messages 参数校验：image block 明确 400（尚未支持）', async () => {
+test('POST /v1/messages 非法图片数据 → 400', async () => {
   const r = await fetch(`http://127.0.0.1:${PORT}/v1/messages`, {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
-    body: JSON.stringify({ model: 'x', messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'url', url: 'https://example.com/a.png' } }] }] }),
+    body: JSON.stringify({ model: 'x', messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } }] }] }),
   });
   assert.equal(r.status, 400);
   const j = await r.json();
   assert.equal(j.error.type, 'invalid_request_error');
-  assert.match(j.error.message, /图片输入尚未支持/);
+  assert.equal(j.error.param, 'messages.0.content.0.type');
+  assert.match(j.error.message, /图片/);
 });
 
 test('GET /admin/usage 需鉴权并返回汇总结构', async () => {
@@ -209,14 +210,14 @@ test('POST /v1/responses 合法请求隔离下 → 502 OpenAI 错误形状', asy
   assert.equal(j.error.code, 'upstream_error');
 });
 
-test('POST /v1/responses 图片输入块 → 400 提示图片输入尚未支持', async () => {
+test('POST /v1/responses 非法图片数据 → 400', async () => {
   const r = await fetch(`http://127.0.0.1:${PORT}/v1/responses`, {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
-    body: JSON.stringify({ model: 'x', input: [{ role: 'user', content: [{ type: 'input_image', image_url: 'https://example.com/a.png' }] }] }),
+    body: JSON.stringify({ model: 'x', input: [{ role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,AAAA' }] }] }),
   });
   assert.equal(r.status, 400);
   const j = await r.json();
-  assert.match(j.error.message, /图片输入尚未支持/);
+  assert.match(j.error.message, /图片/);
 });
 
 test('GET /v1/responses/{id} 未知 id → 404 response_not_found；无 key → 401', async () => {
@@ -344,4 +345,30 @@ test('畸形 % 编码的 model id → 400 OpenAI 错误形状（非 500）；无
   assert.equal(j.error.param, 'model');
   assert.equal(j.error.code, 'invalid_request');
   assert.equal(typeof j.error.message, 'string');
+});
+
+test('POST /v1/messages 合法图片输入走直连 Chat（隔离未登录 → 502 而非 400）', async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/messages`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'x', messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' } }] }] }),
+  });
+  assert.equal(r.status, 502);
+  const j = await r.json();
+  assert.equal(j.type, 'error');
+  assert.equal(j.error.type, 'upstream_error');
+});
+
+test('POST /v1/chat/completions 与 /v1/responses 合法图片输入 → 502 而非 400', async () => {
+  const chat = await fetch(`http://127.0.0.1:${PORT}/v1/chat/completions`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'x', messages: [{ role: 'user', content: [{ type: 'text', text: '看图' }, { type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] }] }),
+  });
+  assert.equal(chat.status, 502);
+  assert.equal((await chat.json()).error.type, 'server_error');
+  const resp = await fetch(`http://127.0.0.1:${PORT}/v1/responses`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'x', input: [{ role: 'user', content: [{ type: 'input_text', text: '看图' }, { type: 'input_image', image_url: 'https://example.com/a.png' }] }] }),
+  });
+  assert.equal(resp.status, 502);
+  assert.equal((await resp.json()).error.type, 'server_error');
 });

@@ -57,10 +57,13 @@ test('validate: message / block 结构与不支持的类型', () => {
   expectInvalid({ ...base, messages: [{ role: 'user', content: 123 }] }, 'messages.0.content');
   expectInvalid({ ...base, messages: [{ role: 'user', content: [{ type: 'text', text: 5 }] }] }, 'messages.0.content.0.text');
   expectInvalid({ ...base, messages: [{ role: 'user', content: [{ type: 'audio' }] }] }, 'messages.0.content.0.type');
-  expectInvalid({ ...base, messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'url', url: 'https://x' } }] }] }, 'messages.0.content.0');
+  expectInvalid({ ...base, messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } }] }] }, 'messages.0.content.0');
   expectInvalid({ ...base, messages: [{ role: 'user', content: [{ type: 'tool_use', id: 't', input: {} }] }] }, 'messages.0.content.0.name');
   expectInvalid({ ...base, messages: [{ role: 'user', content: [{ type: 'tool_use', id: 't', name: 'Bash', input: 'x' }] }] }, 'messages.0.content.0.input');
   expectInvalid({ ...base, messages: [{ role: 'user', content: [{ type: 'tool_result', content: 'ok' }] }] }, 'messages.0.content.0.tool_use_id');
+  const goodImg = { model: 'x', messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'url', url: 'https://x/a.png' } }] }] };
+  assert.equal(validateAnthropicMessages(goodImg), goodImg);
+  assert.equal(ANTHROPIC_SUPPORTED_BLOCKS.has('image'), true);
 });
 
 test('validate: tools 定义', () => {
