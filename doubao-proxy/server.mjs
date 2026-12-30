@@ -26,7 +26,7 @@ import { estimateTokens } from '../lib/tokens.mjs';
 import { isTooLong } from '../lib/upstream-errors.mjs';
 import { anthropicToAcpPrompt, anthropicToDoubaoPrompt, doubaoTextToAnthropicBlocks, buildAcpPrompt, DOUBAO_INPUT_CHAR_LIMIT, DOUBAO_CLI_OVERHEAD_RESERVE } from './messages-format.mjs';
 import { cliLoginPage } from './cli-login-page.mjs';
-import { validateAnthropicMessages, RequestValidationError } from './validate.mjs';
+import { validateAnthropicMessages, protocolErrorBody, RequestValidationError } from './validate.mjs';
 import { createUsageLog } from './usage.mjs';
 import { createSlotLimiter } from './limits.mjs';
 import { mergeCatalog, modelListPayload } from './catalog.mjs';
@@ -143,6 +143,19 @@ function authOk(req) {
   if (!expected) return false;
   const key = req.headers['x-api-key'] || (req.headers['authorization'] || '').replace(/^Bearer\s+/i, '');
   return key === expected;
+}
+
+function requireOpenAIAuth(req, res) {
+  if (authOk(req)) return true;
+  json(res, 401, protocolErrorBody('openai-chat', 401, { message: 'invalid doubao api key', type: 'authentication_error', code: 'invalid_api_key' }));
+  return false;
+}
+
+function sendValidationError(res, protocol, e) {
+  if (protocol === 'anthropic') {
+    return json(res, 400, protocolErrorBody('anthropic', 400, { message: e.message, type: 'invalid_request_error', param: e.param || undefined, code: e.code }));
+  }
+  return json(res, 400, protocolErrorBody(protocol, 400, { message: e.message, type: 'invalid_request_error', param: e.param || null, code: e.code }));
 }
 
 function sendSse(res, ev, data) {
@@ -397,9 +410,7 @@ async function handleMessages(req, res) {
   try { payload = JSON.parse((await readBody(req)).toString('utf8')); } catch { return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: 'invalid json' } }); }
   try { validateAnthropicMessages(payload); }
   catch (e) {
-    if (e instanceof RequestValidationError) {
-      return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: e.message, param: e.param || undefined, code: e.code } });
-    }
+    if (e instanceof RequestValidationError) return sendValidationError(res, 'anthropic', e);
     throw e;
   }
   const canonical = decodeAnthropicRequest(payload);
@@ -409,13 +420,13 @@ async function handleMessages(req, res) {
 }
 
 async function handleChatCompletions(req, res) {
-  if (!authOk(req)) return json(res, 401, openaiErrorBody({ message: 'invalid doubao api key', type: 'authentication_error', code: 'invalid_api_key' }));
+  if (!requireOpenAIAuth(req, res)) return;
   let payload;
   try { payload = JSON.parse((await readBody(req)).toString('utf8')); } catch { return json(res, 400, openaiErrorBody({ message: 'invalid json', type: 'invalid_request_error', code: 'invalid_json' })); }
   let canonical;
   try { canonical = decodeOpenAIChatRequest(payload); }
   catch (e) {
-    if (e instanceof RequestValidationError) return json(res, 400, openaiErrorBody({ message: e.message, type: 'invalid_request_error', param: e.param || null, code: e.code }));
+    if (e instanceof RequestValidationError) return sendValidationError(res, 'openai-chat', e);
     throw e;
   }
   const sink = createOpenAIChatSink(res, { request: canonical, includeUsage: payload.stream_options?.include_usage === true });
@@ -424,12 +435,12 @@ async function handleChatCompletions(req, res) {
 }
 
 async function handleResponses(req, res) {
-  if (!authOk(req)) return json(res, 401, openaiErrorBody({ message: 'invalid doubao api key', type: 'authentication_error', code: 'invalid_api_key' }));
+  if (!requireOpenAIAuth(req, res)) return;
   let payload;
   try { payload = JSON.parse((await readBody(req)).toString('utf8')); } catch { return json(res, 400, openaiErrorBody({ message: 'invalid json', type: 'invalid_request_error', code: 'invalid_json' })); }
   try { validateResponsesRequest(payload); }
   catch (e) {
-    if (e instanceof RequestValidationError) return json(res, 400, openaiErrorBody({ message: e.message, type: 'invalid_request_error', param: e.param || null, code: e.code }));
+    if (e instanceof RequestValidationError) return sendValidationError(res, 'openai-responses', e);
     throw e;
   }
   let previousMessages = [];
@@ -450,7 +461,7 @@ async function handleResponses(req, res) {
       decodeReplay: (item) => responseStore.decode(apiOwner, payload.model, item),
     });
   } catch (e) {
-    if (e instanceof RequestValidationError) return json(res, 400, openaiErrorBody({ message: e.message, type: 'invalid_request_error', param: e.param || null, code: e.code }));
+    if (e instanceof RequestValidationError) return sendValidationError(res, 'openai-responses', e);
     throw e;
   }
   const shouldStore = payload.store !== false;
@@ -480,7 +491,7 @@ function responsesStoreError(res, e) {
 }
 
 async function handleResponsesResource(req, res, url) {
-  if (!authOk(req)) return json(res, 401, openaiErrorBody({ message: 'invalid doubao api key', type: 'authentication_error', code: 'invalid_api_key' }));
+  if (!requireOpenAIAuth(req, res)) return;
   const parts = url.pathname.split('/').filter(Boolean); // ['v1','responses',id] 或 [...,'input_items']
   if (parts.length < 3) return json(res, 404, openaiErrorBody({ message: 'not found', type: 'invalid_request_error', code: 'not_found' }));
   const id = decodeURIComponent(parts[2]);
@@ -504,7 +515,7 @@ async function handleResponsesResource(req, res, url) {
 }
 
 async function handleResponsesCompact(req, res) {
-  if (!authOk(req)) return json(res, 401, openaiErrorBody({ message: 'invalid doubao api key', type: 'authentication_error', code: 'invalid_api_key' }));
+  if (!requireOpenAIAuth(req, res)) return;
   let payload;
   try { payload = JSON.parse((await readBody(req)).toString('utf8')); } catch { return json(res, 400, openaiErrorBody({ message: 'invalid json', type: 'invalid_request_error', code: 'invalid_json' })); }
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return json(res, 400, openaiErrorBody({ message: '请求体必须是 JSON 对象', type: 'invalid_request_error' }));
@@ -518,7 +529,7 @@ async function handleResponsesCompact(req, res) {
   if (payload.previous_response_id !== undefined) compactBody.previous_response_id = payload.previous_response_id;
   try { validateResponsesRequest(compactBody); }
   catch (e) {
-    if (e instanceof RequestValidationError) return json(res, 400, openaiErrorBody({ message: e.message, type: 'invalid_request_error', param: e.param || null, code: e.code }));
+    if (e instanceof RequestValidationError) return sendValidationError(res, 'openai-responses', e);
     throw e;
   }
   let previousMessages = [];
@@ -536,7 +547,7 @@ async function handleResponsesCompact(req, res) {
       decodeReplay: (item) => responseStore.decode(apiOwner, payload.model, item),
     });
   } catch (e) {
-    if (e instanceof RequestValidationError) return json(res, 400, openaiErrorBody({ message: e.message, type: 'invalid_request_error', param: e.param || null, code: e.code }));
+    if (e instanceof RequestValidationError) return sendValidationError(res, 'openai-responses', e);
     throw e;
   }
   const summaryPayload = {
@@ -923,14 +934,29 @@ async function handleAdminStatus(req, res) {
 }
 
 /** 模型列表：聚合所有已缓存槽目录（不强制打上游）；全空时才回源一次。 */
-async function handleModels(req, res) {
+async function currentModelList() {
   let entries = slots.map((slot) => ({ slot: slot.index, models: slot.models || [] }));
   if (!entries.some((e) => e.models.length > 0)) {
     const slot = await pickSlot();
     const models = await ensureModels(slot);
     entries = [{ slot: slot.index, models }];
   }
-  json(res, 200, modelListPayload(mergeCatalog(entries)));
+  return modelListPayload(mergeCatalog(entries));
+}
+
+async function handleModels(req, res) {
+  json(res, 200, await currentModelList());
+}
+
+/** OpenAI 兼容的按 id 取单个模型；需要鉴权（沿用 authOk）。 */
+async function handleModelRetrieve(req, res, modelId) {
+  if (!requireOpenAIAuth(req, res)) return;
+  const payload = await currentModelList();
+  const model = payload.data.find((m) => m.id === modelId || m.display_name === modelId);
+  if (!model) {
+    return json(res, 404, protocolErrorBody('openai-chat', 404, { message: `model not found: ${modelId}`, type: 'invalid_request_error', code: 'model_not_found', param: 'model' }));
+  }
+  json(res, 200, model);
 }
 
 /** 多账号模型目录合并视图；?refresh=1 强制刷新已登录槽的目录缓存。 */
@@ -1016,6 +1042,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/v1/responses/compact' && req.method === 'POST') return await handleResponsesCompact(req, res);
     if (url.pathname.startsWith('/v1/responses/')) return await handleResponsesResource(req, res, url);
     if (url.pathname === '/v1/models' && req.method === 'GET') return await handleModels(req, res);
+    if (url.pathname.startsWith('/v1/models/') && req.method === 'GET') return await handleModelRetrieve(req, res, decodeURIComponent(url.pathname.slice('/v1/models/'.length)));
     if (url.pathname === '/v1/messages/count_tokens' && req.method === 'POST') {
       let cp = null; try { cp = JSON.parse((await readBody(req)).toString('utf8')); } catch {}
       const ctText = cp ? (anthropicToAcpPrompt(cp) + JSON.stringify(cp.tools || [])) : '';

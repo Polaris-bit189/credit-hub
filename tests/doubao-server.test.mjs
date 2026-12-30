@@ -288,3 +288,34 @@ test('POST /v1/responses/compact 未知字段/坏 compaction → 400；合法请
   assert.equal(j.error.type, 'server_error');
   assert.equal(j.error.code, 'upstream_error');
 });
+
+test('OpenAI 端点接受 Bearer 鉴权且错误仍为 OpenAI 形状', async () => {
+  const rOk = await fetch(`http://127.0.0.1:${PORT}/v1/chat/completions`, {
+    method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer doubao-local-key' },
+    body: JSON.stringify({ model: 'x', messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(rOk.status, 502);
+  const rBad = await fetch(`http://127.0.0.1:${PORT}/v1/responses`, {
+    method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer wrong' },
+    body: JSON.stringify({ model: 'x', input: 'hi' }),
+  });
+  assert.equal(rBad.status, 401);
+  const j = await rBad.json();
+  assert.equal(j.error.code, 'invalid_api_key');
+  assert.equal(j.error.type, 'invalid_request_error');
+});
+
+test('GET /v1/models/{id} 需鉴权；auto 可查；未知 404 model_not_found', async () => {
+  const r401 = await fetch(`http://127.0.0.1:${PORT}/v1/models/auto`);
+  assert.equal(r401.status, 401);
+  const r = await fetch(`http://127.0.0.1:${PORT}/v1/models/auto`, { headers: { 'x-api-key': 'doubao-local-key' } });
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.equal(j.id, 'auto');
+  assert.equal(j.object, 'model');
+  const r404 = await fetch(`http://127.0.0.1:${PORT}/v1/models/no-such-model`, { headers: { authorization: 'Bearer doubao-local-key' } });
+  assert.equal(r404.status, 404);
+  const j404 = await r404.json();
+  assert.equal(j404.error.code, 'model_not_found');
+  assert.equal(j404.error.type, 'invalid_request_error');
+});

@@ -94,3 +94,28 @@ export function validateAnthropicMessages(payload) {
   }
   return payload;
 }
+
+import { validateOpenAIChatRequest, OPENAI_CHAT_IGNORED_PARAMS, openaiErrorBody } from './core/openai-chat.mjs';
+import { validateResponsesRequest, RESPONSES_IGNORED_PARAMS } from './core/responses.mjs';
+
+export { validateOpenAIChatRequest, validateResponsesRequest, OPENAI_CHAT_IGNORED_PARAMS, RESPONSES_IGNORED_PARAMS };
+
+/** 按协议分发请求体校验（M2：Anthropic / OpenAI Chat / OpenAI Responses）。 */
+export function validateProtocolRequest(protocol, payload) {
+  if (protocol === 'anthropic') return validateAnthropicMessages(payload);
+  if (protocol === 'openai-chat') return validateOpenAIChatRequest(payload);
+  if (protocol === 'openai-responses') return validateResponsesRequest(payload);
+  throw new Error(`未知协议: ${protocol}`);
+}
+
+/** 统一错误体：Anthropic 保持 {type:'error',error:{...}}；OpenAI 两协议用 {error:{message,type,param,code}}。 */
+export function protocolErrorBody(protocol, status, { message = 'error', type, code = null, param = null } = {}) {
+  if (protocol === 'anthropic') {
+    const errType = type || (status === 401 ? 'authentication_error' : status === 400 ? 'invalid_request_error' : status === 404 ? 'not_found_error' : 'api_error');
+    const error = { type: errType, message };
+    if (param) error.param = param;
+    if (code) error.code = code;
+    return { type: 'error', error };
+  }
+  return openaiErrorBody({ message, type: type || (status === 401 ? 'authentication_error' : 'invalid_request_error'), code, param });
+}
