@@ -452,3 +452,30 @@ pool.mjs 同理支持 `CREDIT_HUB_DATA`（默认源码目录）隔离 `logs/` �
   把 `clientGone` 误判为 true（对 `connection: close` 等客户端尤其明显），导致占位 thinking / 心跳 /
   流式写入全被跳过、甚至不 `res.end()`。改为 `res.on('close', () => { if (!res.writableEnded) { clientGone = true; stopHeartbeat(); } })`。
 - 全量 `node --test tests/*.test.mjs` 262 项全绿；8791 已重启加载修复（重启后复测 SSE 顺序正常）。
+
+## 22. 豆包通道 M1：凭证金库 / 用量 / 校验 / 限额 / 目录（2026-12-30）
+
+- `doubao-proxy/vault.mjs`：AES-256-GCM 信封 + `.doubao-vault.key`（0600）；`direct-auth.js` 的 `readAuthState` / `persistDeviceStateSync` / `persistAuthState` 统一走 vault，旧明文自动迁移，`checkin.mjs` 等调用方零改动。
+- `doubao-proxy/usage.mjs`：JSONL 账本（`<DATA_DIR>/usage/doubao-usage-YYYY-MM-DD.jsonl`，北京时间、保留 30 天），`record` / `summary`；`handleMessages` 收尾写一条（`channel/ok/status/model/account/durationMs/ttftMs/inputTokens/outputTokens/reuse/stream`）。
+- `doubao-proxy/validate.mjs`：`/v1/messages` 严格校验（400 带 `error.param`）；未知 block 显式拒绝，`image` 在 M1 报「图片输入尚未支持」；`IGNORED_ANTHROPIC_PARAMS` 原样透传。
+- `doubao-proxy/limits.mjs`：每槽并发（满员排队、`queueTimeoutMs` 超时跳过）+ 大请求滑窗（`largeRequestBytes` 阈值、`largeRequestBudget`/`largeRequestWindowMs`）；`runChatChannel` 按槽、`handleAcpMessages` 按账号 `acquire/release`，跳过的槽记录原因。
+- `doubao-proxy/catalog.mjs`：多槽模型目录按 id 合并（`slots` / `default_for_slots` / `efforts` / `agentModes` / `available`）；`GET /admin/models?refresh=1`、`GET /admin/usage` 为新端点（均需 `x-api-key`）。
+- 测试：`tests/doubao-vault.test.mjs`、`doubao-usage.test.mjs`、`doubao-validate.test.mjs`、`doubao-limits.test.mjs`、`doubao-catalog.test.mjs`，以及 `doubao-server.test.mjs` 追加 4 条端点/校验用例；全量 `node --test "tests/*.test.mjs"` 全绿。
+
+## 23. 豆包通道 M2：三协议 codec 与 Responses 能力（2026-12-30）
+
+- `doubao-proxy/core/request.mjs`：原 `messages-format.mjs` 提示词渲染整体迁入（`messages-format.mjs` 变薄 re-export，旧导出不变）；新增内部规范请求（`createCanonicalRequest`/`decodeAnthropicRequest`）、`RequestValidationError` 与 Anthropic sink（`createAnthropicSink`）。
+- `doubao-proxy/core/openai-chat.mjs`：OpenAI Chat Completions 校验/解码（严格顶层白名单 + 忽略参数表）、`openaiErrorBody`、`createOpenAIChatSink`（`chat.completion.chunk` / `[DONE]` / `include_usage` / `reasoning_content` / `tool_calls`）。
+- `doubao-proxy/core/responses.mjs`：Responses 校验/解码（input 项、工具、reasoning.effort、include、previous_response_id、compaction/reasoning 回放）、响应对象与 `createResponsesSink` 状态机（`response.created → output_item.* → response.completed`）；`store:false` 不缓存。
+- `doubao-proxy/responses-store.mjs`：内存 LRU 缓存（1h / 128 条 / 64MiB）；`encode`/`decode`/`sealReasoning` 使用 `<DATA_DIR>/response-replay.key`（32B、0600，AES-256-GCM，绑定 owner/model/kind，24h）。
+- `doubao-proxy/core/capture.mjs`：`createMemoryResponse` + `createCaptureSink`，供 `/v1/responses/compact` 在进程内调用共享通道生成摘要。
+- `server.mjs`：`handleMessages`/`handleChatCompletions`/`handleResponses` 统一走 `dispatchMessages(req,res,canonical,metrics,sink)`；`runChatChannel`/`handleAcpMessages` 只向 sink 写事件；新增 `/v1/chat/completions`、`/v1/responses`、`/v1/responses/{id}`（GET/DELETE）、`/v1/responses/{id}/input_items`、`/v1/responses/compact`、`GET /v1/models/{id}`；`requireOpenAIAuth`/`sendValidationError`/`protocolErrorBody` 统一错误映射。
+- 测试：`tests/core-request.test.mjs`、`doubao-openai-chat.test.mjs`、`doubao-responses-store.test.mjs`、`doubao-responses.test.mjs`、`doubao-responses-replay.test.mjs`、`doubao-protocols-validate.test.mjs` 及 `tests/doubao-server.test.mjs` 追加用例；M1 全部既有测试断言不变通过。
+
+## 24. 豆包通道 M3：图片输入 / 额度与签到 / pool 数据透出（2026-12-31）
+
+- `doubao-proxy/image-upload.mjs`：移植 `image_upload.py` 的 `/alice/resource/prepare_upload` + ImageX（ApplyImageUpload/transfer/CommitImageUpload，AWS4 签名）+ `/alice/resource/register`；类型/10MB 上限/魔数校验，超时 30s，错误分类 `ImageUploadError.code`；Cookie 仅发豆包 API，ImageX/存储域名只带短时 STS 签名。
+- 图片块入 canonical：`core/request.mjs` 新增 image 校验/嗅探/fingerprint/收集 helper；`validate.mjs` 接受 `image`（非法数据 400 带 param 且消息含「图片」「不支持」）；OpenAI Chat `image_url`、Responses `input_image` 解码为 `{type:'image',source}`。`direct-api.js` `buildCompletionPayload` 支持 `attachments`（`block_type:10052` attachment_block）；`server.mjs` 直连 Chat 按槽上传附件、图片请求跳过 Chat 会话复用；`handleAcpMessages` 遇图片返回 400 `images_not_supported`（不静默丢图，也不回落 ACP）。
+- `doubao-proxy/quota.mjs`：`quotaWindows`/`overviewWindows` 解析官方额度窗口；`fetchQuotaView` 查 `quota/summary`（空窗口回退 `overview`），错误分类 `quota_auth_required/quota_timeout/quota_network_error/quota_invalid_response/quota_upstream_error`；`createCheckinService` 包装 `checkin.mjs`（并发复用、超时 504、失败/坏输出 502）。`server.mjs` 新增 `GET /admin/quota[?slot=N]`、`POST /admin/checkin`、`GET /admin/benefits`（`benefits.enabled` 开关，默认 404）；`checkin.mjs` 支持 `DOUBAO_PROXY_DATA`/`DOUBAO_PROXY_CONFIG` 隔离。
+- pool 联动：`lib/ui-data.mjs` 的 `doubao` 新增 `usage`（`/admin/usage?days=7`）与 `catalog`（`/admin/models`），旧 `models`/`slots` 不变；`lib/selfcheck.mjs` `accounts.doubao` detail 追加槽位明细、extra 增加 `doubaoSlots`/`doubaoUsage`（不新增 check id）。
+- 验收：`tests/acceptance/m3_gate_task_1..5.mjs`、`m3_gate_exit.mjs`（Oracle 盲写）；全量 `node --test "tests/*.test.mjs"` 全绿无 skipped；隔离真实进程 smoke 覆盖 `/admin/quota`、`/admin/checkin`、`/admin/benefits`、三协议合法/非法图片路径。

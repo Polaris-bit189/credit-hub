@@ -16,8 +16,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
-import { createDirectAuth } from './direct-auth.js';
-import { createDirectClient, parseActionBarModels, DIRECT_BOT_ID } from './direct-api.js';
+import { execFile } from 'node:child_process';
+import { createDirectAuth, DIRECT_BASE_URL } from './direct-auth.js';
+import { createDirectClient, parseActionBarModels, DIRECT_BOT_ID, buildQueryParams } from './direct-api.js';
 import { fetchDoubaoCredit } from './credit.js';
 import { createAcpRunner, toBridgeTools, buildToolGuide } from './acp-runner.js';
 import { CHAT_IDLE_MS, MAX_CHAT_CONVERSATIONS, newChatConversation, nextChatConversation, chatSnapshot, chatReuseRejectReason, chatDeltaFor } from './chat-reuse.mjs';
@@ -26,6 +27,18 @@ import { estimateTokens } from '../lib/tokens.mjs';
 import { isTooLong } from '../lib/upstream-errors.mjs';
 import { anthropicToAcpPrompt, anthropicToDoubaoPrompt, doubaoTextToAnthropicBlocks, buildAcpPrompt, DOUBAO_INPUT_CHAR_LIMIT, DOUBAO_CLI_OVERHEAD_RESERVE } from './messages-format.mjs';
 import { cliLoginPage } from './cli-login-page.mjs';
+import { validateAnthropicMessages, protocolErrorBody, RequestValidationError } from './validate.mjs';
+import { createUsageLog } from './usage.mjs';
+import { createSlotLimiter } from './limits.mjs';
+import { mergeCatalog, modelListPayload } from './catalog.mjs';
+import { decodeAnthropicRequest, createAnthropicSink, collectImageBlocks, messagesHaveImages } from './core/request.mjs';
+import { createImageUploader, resolveImageSource, ImageUploadError } from './image-upload.mjs';
+import { fetchQuotaView, createCheckinService, QUOTA_TIMEOUT_MS, CHECKIN_TIMEOUT_MS } from './quota.mjs';
+import { finishAcpStreamError, finishChatStreamError } from './core/stream-errors.mjs';
+import { decodeOpenAIChatRequest, createOpenAIChatSink, openaiErrorBody } from './core/openai-chat.mjs';
+import { createResponseStore, responseOwner, ResponseStoreError } from './responses-store.mjs';
+import { decodeResponsesRequest, validateResponsesRequest, createResponsesSink, canonicalAssistantFromOutput, responsesUsage } from './core/responses.mjs';
+import { createMemoryResponse, createCaptureSink } from './core/capture.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = process.env.DOUBAO_PROXY_CONFIG || path.join(__dirname, 'doubao-config.json');
@@ -36,6 +49,17 @@ function loadCfg() {
   try { return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch { return { listen: '127.0.0.1:8791', apiKey: 'doubao-local-key', slots: 2 }; }
 }
 const cfg = loadCfg();
+const usageLog = createUsageLog({ dataDir: DATA_DIR });
+const limiter = createSlotLimiter({ config: cfg.limits });
+const responseStore = createResponseStore({ dataDir: DATA_DIR });
+const apiOwner = responseOwner(cfg.apiKey || '');
+const imageUploader = createImageUploader({ baseUrl: DIRECT_BASE_URL });
+const quotaTimeoutMs = Number(cfg.quotaTimeoutMs) > 0 ? Number(cfg.quotaTimeoutMs) : QUOTA_TIMEOUT_MS;
+const checkinTimeoutMs = Number(cfg.checkinTimeoutMs) > 0 ? Number(cfg.checkinTimeoutMs) : CHECKIN_TIMEOUT_MS;
+const checkinService = createCheckinService({
+  execImpl: execFile, scriptPath: path.join(__dirname, 'checkin.mjs'), cwd: __dirname, timeoutMs: checkinTimeoutMs,
+});
+let lastBenefits = { quota: null, checkin: null };
 const SLOT_COUNT = Math.max(1, Number(cfg.slots) || 2);
 initProfiles(SLOT_COUNT); // 建 cli-profiles/slot-*/ 目录（ACP 多账号用）
 const slots = []; // index 1..SLOT_COUNT
@@ -132,6 +156,19 @@ function authOk(req) {
   return key === expected;
 }
 
+function requireOpenAIAuth(req, res) {
+  if (authOk(req)) return true;
+  json(res, 401, protocolErrorBody('openai-chat', 401, { message: 'invalid doubao api key', type: 'authentication_error', code: 'invalid_api_key' }));
+  return false;
+}
+
+function sendValidationError(res, protocol, e) {
+  if (protocol === 'anthropic') {
+    return json(res, 400, protocolErrorBody('anthropic', 400, { message: e.message, type: 'invalid_request_error', param: e.param || undefined, code: e.code }));
+  }
+  return json(res, 400, protocolErrorBody(protocol, 400, { message: e.message, type: 'invalid_request_error', param: e.param || null, code: e.code }));
+}
+
 function sendSse(res, ev, data) {
   res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`);
 }
@@ -163,7 +200,17 @@ async function acpAccountCandidates(preferredKey = '') {
 }
 
 /** 带 tools 的请求走 ACP Task 通道（豆包 CLI，扣积分，MCP 工具注入） */
-async function handleAcpMessages(req, res, payload) {
+async function handleAcpMessages(req, res, payload, sink) {
+  const metrics = payload.__metrics || null;
+  if (messagesHaveImages(payload.messages)) {
+    if (metrics) metrics.ok = false;
+    return sink.error(400, {
+      type: 'invalid_request_error',
+      message: 'ACP Task 通道不支持图片输入（请使用无 tools 的直连 Chat，或配置 chatTools 走直连 Chat）',
+      code: 'images_not_supported',
+    });
+  }
+  const large = limiter.isLarge(Buffer.byteLength(JSON.stringify(payload || {})));
   let clientGone = false;
   let stopHeartbeat = () => {};
   // 注意：不能用 req.on('close') 判断客户端断开——请求体读完（readBody 之后）它就会触发，
@@ -176,45 +223,26 @@ async function handleAcpMessages(req, res, payload) {
   // 豆包 ACP 不回传 token 用量：按请求/响应文本做本地估算，至少让客户端有数可显。
   // 用实际注入的 schema 体积（核心工具）估算，而非全量 tools。
   const inputEstimate = estimateTokens(promptText + guide + JSON.stringify(toBridgeTools(payload.tools || []))) || 1;
+  // 失败路径也记录本地估算输入 token
+  if (metrics) metrics.inputEstimate = inputEstimate;
+  sink.setInputTokens?.(inputEstimate);
 
-  let nextIndex = 0;   // 下一个可用 content block 下标
-  let openType = null; // 当前打开的块类型：'thinking' | 'text' | null
-  let openIndex = -1;
-  let sseStarted = false;
   let streamedText = '';
   let streamedThought = '';
-
-  // 收到请求会立刻发一条 thinking 占位（见 baseTask 下方 pushThought 调用），所以 200 头通常已发出；
-  // 之后才出现的上下文超长错误改走 SSE 的 error 事件（见 outcome 错误分支），不再回 HTTP 400。
-  const startSse = () => {
-    if (sseStarted || !payload.stream) return;
-    sseStarted = true;
-    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });
-    try { res.socket?.setNoDelay?.(true); } catch {}
-    sendSse(res, 'message_start', { type: 'message_start', message: { id: 'msg_' + crypto.randomBytes(8).toString('hex'), type: 'message', role: 'assistant', model: payload.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: inputEstimate, output_tokens: 0 } } });
-  };
-  const closeOpenBlock = () => {
-    if (openType === null) return;
-    sendSse(res, 'content_block_stop', { type: 'content_block_stop', index: openIndex });
-    openType = null;
-  };
-  const ensureBlock = (type) => {
-    if (openType === type) return;
-    closeOpenBlock();
-    openIndex = nextIndex++;
-    openType = type;
-    sendSse(res, 'content_block_start', { type: 'content_block_start', index: openIndex, content_block: type === 'thinking' ? { type: 'thinking', thinking: '' } : { type: 'text', text: '' } });
-  };
-
   // 模型真实吐出的内容是否已流出（用于判断出错时还能不能换账号重来 / 回 400）。
-  // 和 sseStarted 不同：开流占位（「已接收请求」thinking）不算真实内容。
+  // 开流占位（「已接收请求」thinking）不算真实内容。
   let streamedReal = false;
   const pushThought = (d) => {
     if (!payload.stream || clientGone || !d) return;
-    startSse();
-    ensureBlock('thinking');
-    sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: openIndex, delta: { type: 'thinking_delta', thinking: d } });
+    sink.start();
+    sink.thinking(d);
     streamedThought += d;
+  };
+  const pushText = (d) => {
+    if (!payload.stream || clientGone || !d) return;
+    sink.start();
+    sink.text(d);
+    streamedText += d;
   };
 
   const baseTask = {
@@ -229,15 +257,14 @@ async function handleAcpMessages(req, res, payload) {
     onThought: (d) => {
       if (!d) return;
       streamedReal = true;
+      if (metrics && metrics.ttftMs === null) metrics.ttftMs = Date.now() - metrics.startedAt;
       pushThought(d);
     },
     onText: (d) => {
       if (!payload.stream || clientGone || !d) return;
       streamedReal = true;
-      startSse();
-      ensureBlock('text');
-      sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: openIndex, delta: { type: 'text_delta', text: d } });
-      streamedText += d;
+      if (metrics && metrics.ttftMs === null) metrics.ttftMs = Date.now() - metrics.startedAt;
+      pushText(d);
     },
   };
 
@@ -270,13 +297,30 @@ async function handleAcpMessages(req, res, payload) {
   let outcome = null;
   let usedKey = '';
   for (const acct of candidates) {
-    if (clientGone) return;
+    if (clientGone) { if (metrics) metrics.ok = false; return; }
+    const acctName = acct.key || 'default';
+    const lease = await limiter.acquire(acctName, { large });
+    if (!lease.ok) {
+      tried.push(`${acctName}: ${lease.reason === 'large_budget' ? '大请求配额已满' : '并发排队超时'}`);
+      console.error(`[acp] 账号 ${acctName} 跳过：${lease.reason}`);
+      continue;
+    }
+    if (metrics) metrics.account = acctName;
+    try {
     // 流式响应在 runTask 里就可能开始写（onText→startSse），所以账号头要在尝试前就设好
     try { if (!res.headersSent) res.setHeader('x-doubao-account', acct.key || 'default'); } catch {}
     let out;
     try { out = await acpRunner.runTask({ ...baseTask, env: acct.env, accountKey: acct.key }); }
     catch (e) { out = { type: 'error', message: String(e?.message || e) }; }
-    if (out && out.type !== 'error') { usedKey = out.accountKey || acct.key || 'default'; console.error('[acp] 200 <- 账号 ' + usedKey); }
+    if (out && out.type !== 'error') {
+      usedKey = out.accountKey || acct.key || 'default';
+      console.error('[acp] 200 <- 账号 ' + usedKey);
+      if (metrics) {
+        metrics.ok = true;
+        metrics.inputEstimate = inputEstimate;
+        metrics.outputTokens = estimateTokens((out.text || streamedText || '') + (out.thought || streamedThought || '') + JSON.stringify(out.calls || []));
+      }
+    }
     outcome = out;
     if (out?.type !== 'error') break;
     const failKey = out?.accountKey || acct.key || '';
@@ -287,39 +331,42 @@ async function handleAcpMessages(req, res, payload) {
     clearAccountBalanceCache(failKey);
     tried.push(`${failKey || 'default'}: ${msg.slice(0, 160)}`);
     console.error(`[acp] 账号 ${failKey || 'default'} 失败，尝试下一个：${msg.slice(0, 160)}`);
+    } finally {
+      lease.release();
+    }
   }
-  if (clientGone) { stopHeartbeat(); return; }
+  if (!outcome) {
+    outcome = { type: 'error', message: tried.length ? `所有豆包账号都被限额跳过: ${tried.join(' | ')}` : 'doubao ACP error' };
+  }
+  if (clientGone) { if (metrics) metrics.ok = false; stopHeartbeat(); return; }
   stopHeartbeat();
   const acctLabel = (outcome && outcome.accountKey) || usedKey || 'default';
   try { if (!res.headersSent) res.setHeader('x-doubao-account', acctLabel); } catch {}
 
   if (outcome.type === 'error') {
+    if (metrics) metrics.ok = false;
     const msg = String(outcome.message || '');
     // 上下文超长：返回 Anthropic 400 invalid_request_error，Claude Code 收到 "prompt is too long" 会自动压缩再重试
     if (isTooLong(msg)) {
       const m = `prompt is too long: ${msg.slice(0, 200)}`;
       try { fs.appendFileSync(path.join(__dirname, '..', 'logs', 'pool-errors.log'), new Date().toISOString() + ' [doubao] toollong ' + m + '\n'); } catch {}
-      if (sseStarted) {
-        // 占位 thinking 已经开流（200 头已发），400 已发不出去：用 SSE 的 error 事件告知，
-        // SDK 会把它当 APIError 抛出，Claude Code 仍按 "prompt is too long" 触发压缩重试。
-        try {
-          closeOpenBlock();
-          sendSse(res, 'error', { type: 'error', error: { type: 'invalid_request_error', message: m } });
-          res.end();
-        } catch { /* 连接已断 */ }
+      if (sink.started) {
+        // 占位 thinking 已经开流（200 头已发），400 已发不出去：用协议错误事件告知
+        sink.streamErrorEvent({ message: m, type: 'invalid_request_error' });
         return;
       }
-      return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: m } });
+      return sink.error(400, { type: 'invalid_request_error', message: m });
     }
     const errMsg = tried.length > 0 ? `所有豆包账号都失败: ${tried.join(' | ')}` : (msg || 'doubao ACP error');
     if (payload.stream) {
-      startSse();
-      closeOpenBlock();
-      sendSse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { input_tokens: inputEstimate, output_tokens: estimateTokens(streamedText + streamedThought) } });
-      sendSse(res, 'message_stop', { type: 'message_stop' });
-      res.end();
+      // Anthropic 保持 M1 空 finish；OpenAI 两协议走 streamError（失败帧，且不触发 onFinish 写缓存）
+      finishAcpStreamError(sink, {
+        message: errMsg,
+        usage: { inputTokens: inputEstimate, outputTokens: estimateTokens(streamedText + streamedThought) },
+        res,
+      });
     } else {
-      json(res, 502, { type: 'error', error: { type: 'upstream_error', message: errMsg } });
+      sink.error(502, { type: 'upstream_error', message: errMsg });
     }
     return;
   }
@@ -339,35 +386,251 @@ async function handleAcpMessages(req, res, payload) {
   const usage = { input_tokens: inputEstimate, output_tokens: outputEstimate };
 
   if (payload.stream) {
-    startSse();
-    closeOpenBlock();
+    sink.start();
+    sink.closeOpen();
     for (const b of blocks) {
-      if (b.type === 'tool_use') {
-        const idx = nextIndex++;
-        sendSse(res, 'content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'tool_use', id: b.id, name: b.name, input: {} } });
-        sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'input_json_delta', partial_json: JSON.stringify(b.input) } });
-        sendSse(res, 'content_block_stop', { type: 'content_block_stop', index: idx });
-      }
+      if (b.type === 'tool_use') sink.toolUse(b);
     }
-    sendSse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: hasTool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage });
-    sendSse(res, 'message_stop', { type: 'message_stop' });
-    res.end();
+    sink.finish({ blocks, stopReason: hasTool ? 'tool_use' : 'end_turn', usage: { inputTokens: usage.input_tokens, outputTokens: usage.output_tokens } });
     return;
   }
 
-  json(res, 200, {
-    id: 'msg_' + crypto.randomBytes(8).toString('hex'), type: 'message', role: 'assistant', model: payload.model,
-    content: blocks, stop_reason: hasTool ? 'tool_use' : 'end_turn', stop_sequence: null,
-    usage,
-  });
+  sink.finish({ blocks, stopReason: hasTool ? 'tool_use' : 'end_turn', usage: { inputTokens: usage.input_tokens, outputTokens: usage.output_tokens } });
+}
+
+function newMetrics() {
+  return { startedAt: Date.now(), ttftMs: null, reuse: false, account: '', channel: 'chat', inputEstimate: null, outputTokens: null, ok: undefined };
+}
+
+/** 按账号把当前请求消息里的图片上传为豆包上游附件（顺序与出现顺序一致）。 */
+async function prepareSlotAttachments(slot, payload) {
+  const blocks = collectImageBlocks(payload.messages);
+  if (blocks.length === 0) return [];
+  const cookie = await slot.auth.resolveCookie();
+  if (!cookie) throw new ImageUploadError('豆包账号未登录，无法上传图片', { code: 'image_login_required', status: 401, stage: 'upload' });
+  const attachments = [];
+  for (const block of blocks) {
+    const image = await resolveImageSource(block.source, { fetchImpl: fetch });
+    const up = await imageUploader.upload({
+      cookie, image, queryParams: buildQueryParams(slot.auth.deviceParams()),
+    });
+    attachments.push(up.attachment);
+  }
+  return attachments;
+}
+
+/** 协议无关的请求收尾：统一异常标记与用量账本记录。 */
+async function handleProtocol(req, res, { payload, sink, metrics, recordModel }) {
+  try {
+    await dispatchMessages(req, res, payload, metrics, sink);
+  } catch (e) {
+    // 异常路径在 finally 记录前标记失败，避免 500 异常被记成 200 成功
+    metrics.ok = false;
+    if (!res.headersSent) metrics.errorStatus = 500;
+    throw e;
+  } finally {
+    usageLog.record({
+      channel: metrics.channel,
+      ok: metrics.ok === true || (metrics.ok !== false && res.statusCode >= 200 && res.statusCode < 400),
+      status: metrics.errorStatus ?? res.statusCode,
+      model: recordModel !== undefined ? String(recordModel || '') : String(payload.model || ''),
+      account: metrics.account || String(res.getHeader?.('x-doubao-account') || ''),
+      durationMs: Date.now() - metrics.startedAt,
+      ttftMs: metrics.ttftMs,
+      inputTokens: metrics.inputEstimate,
+      outputTokens: metrics.outputTokens,
+      reuse: metrics.reuse === true,
+      stream: !!payload.stream,
+    });
+  }
 }
 
 async function handleMessages(req, res) {
   if (!authOk(req)) return json(res, 401, { type: 'error', error: { type: 'authentication_error', message: 'invalid doubao api key' } });
   let payload;
   try { payload = JSON.parse((await readBody(req)).toString('utf8')); } catch { return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: 'invalid json' } }); }
+  try { validateAnthropicMessages(payload); }
+  catch (e) {
+    if (e instanceof RequestValidationError) return sendValidationError(res, 'anthropic', e);
+    throw e;
+  }
+  const canonical = decodeAnthropicRequest(payload);
+  const sink = createAnthropicSink(res, { request: canonical });
+  const metrics = newMetrics();
+  return await handleProtocol(req, res, { payload: canonical, sink, metrics, recordModel: payload.model });
+}
 
+async function handleChatCompletions(req, res) {
+  if (!requireOpenAIAuth(req, res)) return;
+  let payload;
+  try { payload = JSON.parse((await readBody(req)).toString('utf8')); } catch { return json(res, 400, openaiErrorBody({ message: 'invalid json', type: 'invalid_request_error', code: 'invalid_json' })); }
+  let canonical;
+  try { canonical = decodeOpenAIChatRequest(payload); }
+  catch (e) {
+    if (e instanceof RequestValidationError) return sendValidationError(res, 'openai-chat', e);
+    throw e;
+  }
+  const sink = createOpenAIChatSink(res, { request: canonical, includeUsage: payload.stream_options?.include_usage === true });
+  const metrics = newMetrics();
+  return await handleProtocol(req, res, { payload: canonical, sink, metrics, recordModel: payload.model });
+}
+
+async function handleResponses(req, res) {
+  if (!requireOpenAIAuth(req, res)) return;
+  let payload;
+  try { payload = JSON.parse((await readBody(req)).toString('utf8')); } catch { return json(res, 400, openaiErrorBody({ message: 'invalid json', type: 'invalid_request_error', code: 'invalid_json' })); }
+  try { validateResponsesRequest(payload); }
+  catch (e) {
+    if (e instanceof RequestValidationError) return sendValidationError(res, 'openai-responses', e);
+    throw e;
+  }
+  let previousMessages = [];
+  if (payload.previous_response_id !== undefined) {
+    try {
+      previousMessages = responseStore.get(apiOwner, payload.previous_response_id).history || [];
+    } catch (e) {
+      if (e instanceof ResponseStoreError) {
+        return json(res, 400, openaiErrorBody({ message: `previous_response_id 不存在或已过期: ${payload.previous_response_id}`, type: 'invalid_request_error', param: 'previous_response_id', code: 'previous_response_not_found' }));
+      }
+      throw e;
+    }
+  }
+  let canonical;
+  try {
+    canonical = decodeResponsesRequest(payload, {
+      previousMessages,
+      decodeReplay: (item) => responseStore.decode(apiOwner, payload.model, item),
+    });
+  } catch (e) {
+    if (e instanceof RequestValidationError) return sendValidationError(res, 'openai-responses', e);
+    throw e;
+  }
+  const shouldStore = payload.store !== false;
+  const sink = createResponsesSink(res, {
+    request: canonical,
+    onFinish: (response) => {
+      let out = response;
+      if (canonical.includeEncryptedReasoning) out = responseStore.sealReasoning(apiOwner, out);
+      if (shouldStore) {
+        const assistant = canonicalAssistantFromOutput(out.output || []);
+        responseStore.put(apiOwner, out, { history: [...canonical.messages, assistant], inputItems: canonical.inputItems || [] });
+      }
+      return out;
+    },
+  });
+  const metrics = newMetrics();
+  return await handleProtocol(req, res, { payload: canonical, sink, metrics, recordModel: payload.model });
+}
+
+const COMPACT_INSTRUCTION = '请把以上对话压缩成简洁的中文摘要，保留关键事实、决定、文件路径、命令与未完成的待办；只输出摘要正文。';
+
+function responsesStoreError(res, e) {
+  if (e instanceof ResponseStoreError) {
+    return json(res, e.status || 404, openaiErrorBody({ message: e.message, type: 'invalid_request_error', code: e.code }));
+  }
+  throw e;
+}
+
+async function handleResponsesResource(req, res, url) {
+  if (!requireOpenAIAuth(req, res)) return;
+  const parts = url.pathname.split('/').filter(Boolean); // ['v1','responses',id] 或 [...,'input_items']
+  if (parts.length < 3) return json(res, 404, openaiErrorBody({ message: 'not found', type: 'invalid_request_error', code: 'not_found' }));
+  let id;
+  try { id = decodeURIComponent(parts[2]); }
+  catch { return json(res, 400, openaiErrorBody({ message: 'invalid response id', type: 'invalid_request_error', param: 'id', code: 'invalid_request' })); }
+  if (parts.length === 4 && parts[3] === 'input_items' && req.method === 'GET') {
+    try {
+      const rec = responseStore.get(apiOwner, id);
+      const data = rec.inputItems || [];
+      return json(res, 200, { object: 'list', data, has_more: false, first_id: data[0]?.id ?? null, last_id: data[data.length - 1]?.id ?? null });
+    } catch (e) { return responsesStoreError(res, e); }
+  }
+  if (parts.length !== 3) return json(res, 404, openaiErrorBody({ message: 'not found', type: 'invalid_request_error', code: 'not_found' }));
+  if (req.method === 'GET') {
+    try { return json(res, 200, responseStore.get(apiOwner, id).response); }
+    catch (e) { return responsesStoreError(res, e); }
+  }
+  if (req.method === 'DELETE') {
+    try { responseStore.delete(apiOwner, id); return json(res, 200, { id, object: 'response.deleted', deleted: true }); }
+    catch (e) { return responsesStoreError(res, e); }
+  }
+  return json(res, 404, openaiErrorBody({ message: 'not found', type: 'invalid_request_error', code: 'not_found' }));
+}
+
+async function handleResponsesCompact(req, res) {
+  if (!requireOpenAIAuth(req, res)) return;
+  let payload;
+  try { payload = JSON.parse((await readBody(req)).toString('utf8')); } catch { return json(res, 400, openaiErrorBody({ message: 'invalid json', type: 'invalid_request_error', code: 'invalid_json' })); }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return json(res, 400, openaiErrorBody({ message: '请求体必须是 JSON 对象', type: 'invalid_request_error' }));
+  for (const key of Object.keys(payload)) {
+    if (!['model', 'input', 'instructions', 'previous_response_id'].includes(key)) {
+      return json(res, 400, openaiErrorBody({ message: `不支持的参数: ${key}`, type: 'invalid_request_error', param: key, code: 'unsupported_parameter' }));
+    }
+  }
+  const compactBody = { model: payload.model, input: payload.input, store: false };
+  if (payload.instructions !== undefined) compactBody.instructions = payload.instructions;
+  if (payload.previous_response_id !== undefined) compactBody.previous_response_id = payload.previous_response_id;
+  try { validateResponsesRequest(compactBody); }
+  catch (e) {
+    if (e instanceof RequestValidationError) return sendValidationError(res, 'openai-responses', e);
+    throw e;
+  }
+  let previousMessages = [];
+  if (payload.previous_response_id !== undefined) {
+    try { previousMessages = responseStore.get(apiOwner, payload.previous_response_id).history || []; }
+    catch (e) {
+      if (e instanceof ResponseStoreError) return json(res, 400, openaiErrorBody({ message: `previous_response_id 不存在或已过期: ${payload.previous_response_id}`, type: 'invalid_request_error', param: 'previous_response_id', code: 'previous_response_not_found' }));
+      throw e;
+    }
+  }
+  let base;
+  try {
+    base = decodeResponsesRequest(compactBody, {
+      previousMessages,
+      decodeReplay: (item) => responseStore.decode(apiOwner, payload.model, item),
+    });
+  } catch (e) {
+    if (e instanceof RequestValidationError) return sendValidationError(res, 'openai-responses', e);
+    throw e;
+  }
+  const summaryPayload = {
+    ...base,
+    messages: [...base.messages, { role: 'user', content: [{ type: 'text', text: COMPACT_INSTRUCTION }] }],
+    tools: [],
+    stream: false,
+  };
+  delete summaryPayload.__raw;
+  const memRes = createMemoryResponse();
+  const capture = createCaptureSink();
+  const metrics = newMetrics();
+  try { await dispatchMessages({ headers: {} }, memRes, summaryPayload, metrics, capture); }
+  catch (e) { console.error(`[doubao-proxy] compact 摘要失败: ${String(e?.message || e).slice(0, 200)}`); }
+  const result = capture.result;
+  if (!result || !result.ok) {
+    const info = result?.error || {};
+    return json(res, result?.status || 502, openaiErrorBody({ message: info.message || 'compact 摘要失败', type: info.type || 'upstream_error', code: info.code || 'upstream_error' }));
+  }
+  const summaryText = (result.blocks || []).filter((b) => b.type === 'text').map((b) => b.text || '').join('');
+  if (!summaryText.trim()) return json(res, 502, openaiErrorBody({ message: 'compact 摘要为空', type: 'upstream_error', code: 'upstream_error' }));
+  const compacted = [{ role: 'user', content: [{ type: 'text', text: `[历史压缩摘要]\n${summaryText}` }] }];
+  let encrypted;
+  try { encrypted = responseStore.encode(apiOwner, base.model, compacted, { kind: 'compaction' }); }
+  catch (e) { return responsesStoreError(res, e); }
+  return json(res, 200, {
+    id: 'resp_' + crypto.randomBytes(12).toString('hex'),
+    object: 'response.compaction',
+    created_at: Math.floor(Date.now() / 1000),
+    status: 'completed',
+    model: base.model,
+    output: [{ id: 'cmp_' + crypto.randomBytes(12).toString('hex'), type: 'compaction', encrypted_content: encrypted }],
+    usage: responsesUsage(result.usage || {}),
+  });
+}
+
+/** 按 tools 与配置选择通道（原 handleMessages 的通道路由部分，逻辑不变）。 */
+async function dispatchMessages(req, res, payload, metrics, sink) {
   const hasTools = Array.isArray(payload.tools) && payload.tools.length > 0;
+  const hasImages = messagesHaveImages(payload.messages);
   // 带 tools 时走哪条路：cfg.chatTools（或环境变量 DOUBAO_CHAT_TOOLS）= 'expert' | 'fast'
   // → 先走直连 Chat 的 Chat 模式模型（带 10040 真实思考块 + 服务端会话续轮），失败且 ACP 可用再回落 ACP；
   // 未配置（默认）→ 走 ACP Task 通道（长任务可靠、上下文另有截断兜底）。无 tools 的请求恒走直连 Chat。
@@ -375,19 +638,25 @@ async function handleMessages(req, res) {
   const useChatTools = chatToolsMode === 'expert' || chatToolsMode === 'fast';
   if (hasTools) {
     if (useChatTools) {
-      const done = await runChatChannel(req, res, payload, { fallback: acpEnabled, chatModelMode: chatToolsMode });
+      const done = await runChatChannel(req, res, payload, { fallback: hasImages ? false : acpEnabled, chatModelMode: chatToolsMode, metrics, sink });
       if (done) return;
-      // Chat 失败且尚未写响应（fallback: acpEnabled）：落到下面的 ACP 通道兜底
+      // Chat 失败且尚未写响应（fallback: 非图片且有 ACP）：落到下面的 ACP 通道兜底
+    }
+    // 默认走 ACP Task 通道的带图请求：即使本机未启用 CLI 也交给 ACP 入口明确拒绝，不得静默丢图
+    if (hasImages && !useChatTools) {
+      metrics.channel = 'acp';
+      metrics.account = '';
+      payload.__metrics = metrics;
+      return await handleAcpMessages(req, res, payload, sink);
     }
     if (!acpEnabled) {
       // ACP 不可用且没走 Chat 工具通道：保持旧行为（Work 模型直连 Chat）
-      if (!useChatTools) await runChatChannel(req, res, payload);
+      if (!useChatTools) await runChatChannel(req, res, payload, { metrics, sink });
       return;
     }
     // 带 tools 的请求走 ACP Task 通道（Task 模式工具调用可靠、上下文另有截断兜底）
     // 豆包上游按字符卡上限（≈262144）：超过时从最旧的消息开始丢弃历史，而不是回 400 逼 Claude Code 整段压缩。
     // 预算还要扣掉工具引导语、MCP 工具 schema，以及豆包 CLI 自身的 system prompt 等不可控开销。
-    const toolsJson = JSON.stringify(payload.tools || []);
     const guide = buildToolGuide(payload.tools || []);
     // 实际注入豆包的只有核心工具 schema（toBridgeTools 按 CORE_MCP_TOOLS 过滤），其余工具降级为
     // guide 里的文本清单——预算要按「真实注入量」算，否则会把 ~188k 的全量 tools 当开销，
@@ -400,11 +669,18 @@ async function handleMessages(req, res) {
       payload.__acpTruncated = { droppedChars: built.droppedChars, promptChars: built.prompt.length, budget: charBudget };
       try { fs.appendFileSync(path.join(__dirname, '..', 'logs', 'pool-errors.log'), new Date().toISOString() + ` [doubao] truncated droppedChars=${built.droppedChars} promptChars=${built.prompt.length} budget=${charBudget}\n`); } catch {}
     }
-    return await handleAcpMessages(req, res, payload);
+    metrics.channel = 'acp';
+    metrics.account = '';
+    metrics.ttftMs = null;
+    metrics.inputEstimate = null;
+    metrics.outputTokens = null;
+    metrics.ok = undefined;
+    payload.__metrics = metrics;
+    return await handleAcpMessages(req, res, payload, sink);
   }
 
   // 无 tools：直连 Chat 通道
-  await runChatChannel(req, res, payload);
+  await runChatChannel(req, res, payload, { metrics, sink });
 }
 
 // ---- 直连 Chat 会话复用状态：conversation_id 续轮（对标 ACP 的空闲会话） ----
@@ -487,7 +763,7 @@ function createToolTagFilter({ onText }) {
   };
 }
 
-async function runChatChannel(req, res, payload, { fallback = false, chatModelMode = '' } = {}) {
+async function runChatChannel(req, res, payload, { fallback = false, chatModelMode = '', metrics = null, sink } = {}) {
   // 直连 Chat 通道（Cookie 直连 /chat/completion SSE，工具走 <dsh_tool_call> 文本标签协议）：
   //   - 同对话的后续轮次复用服务端会话：只发增量文本（conversation_id 续轮），不再每轮压平全量历史；
   //   - chatModelMode='expert'/'fast' 时选 Chat 模式模型（带 10040 真实思考块），否则沿用 Work 模型；
@@ -495,6 +771,7 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
   // 直连同样按字符预算裁剪旧历史（豆包上游上限 ~262144 字符），只在冷开新会话时裁剪。
   const chatBudget = Math.max(8000, DOUBAO_INPUT_CHAR_LIMIT - DOUBAO_CLI_OVERHEAD_RESERVE);
   const messages = Array.isArray(payload.messages) ? payload.messages : [];
+  const hasImages = messagesHaveImages(messages);
   const wantModel = String(payload.model || 'auto');
   const preferred = String(req.headers['x-doubao-account'] || '').trim();
   const chatOrder = (balanceOrder && balanceOrder.length > 0)
@@ -506,53 +783,32 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
   }
   const timeoutMs = Number(cfg.chatTimeoutMs) > 0 ? Number(cfg.chatTimeoutMs) : 300000;
   const chatTried = [];
+  const large = limiter.isLarge(Buffer.byteLength(JSON.stringify(payload || {})));
+  const markDelta = () => { if (metrics && metrics.ttftMs === null) metrics.ttftMs = Date.now() - metrics.startedAt; };
 
-  // ---- Anthropic SSE 输出状态（payload.stream 才写） ----
+  // ---- 流式输出交给协议 sink（Anthropic / OpenAI Chat / Responses） ----
   let clientGone = false;
   const abortCtl = new AbortController();
   res.on('close', () => { if (!res.writableEnded) { clientGone = true; abortCtl.abort(); } });
-  let sseStarted = false;
-  let nextIndex = 0;
-  let openType = null;
-  let openIndex = -1;
-  let streamedReal = false;
   let inputEstimate = 1;
-  const startSse = () => {
-    if (sseStarted || !payload.stream) return;
-    sseStarted = true;
-    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });
-    try { res.socket?.setNoDelay?.(true); } catch {}
-    sendSse(res, 'message_start', { type: 'message_start', message: { id: 'msg_' + crypto.randomBytes(8).toString('hex'), type: 'message', role: 'assistant', model: payload.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: inputEstimate, output_tokens: 0 } } });
-  };
-  const closeOpenBlock = () => {
-    if (openType === null) return;
-    sendSse(res, 'content_block_stop', { type: 'content_block_stop', index: openIndex });
-    openType = null;
-  };
-  const ensureBlock = (type) => {
-    if (openType === type) return;
-    closeOpenBlock();
-    openIndex = nextIndex++;
-    openType = type;
-    sendSse(res, 'content_block_start', { type: 'content_block_start', index: openIndex, content_block: type === 'thinking' ? { type: 'thinking', thinking: '' } : { type: 'text', text: '' } });
-  };
+  let streamedReal = false;
   const writable = () => !!payload.stream && !clientGone && !res.writableEnded;
   const pushThought = (d) => {
     if (!writable() || !d) return;
-    startSse();
-    ensureBlock('thinking');
-    sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: openIndex, delta: { type: 'thinking_delta', thinking: d } });
+    sink.start();
+    sink.thinking(d);
   };
   const pushText = (d) => {
     if (!writable() || !d) return;
-    startSse();
-    ensureBlock('text');
-    sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: openIndex, delta: { type: 'text_delta', text: d } });
+    sink.start();
+    sink.text(d);
   };
 
   /** 一次上游尝试：runTask + 流式回调（流式时返回的 filter 里攒着工具标签）。 */
-  const attempt = async (slot, e, text, convOpts) => {
+  const attempt = async (slot, e, text, convOpts, attachments = []) => {
     inputEstimate = estimateTokens(text) || 1;
+    if (metrics) { metrics.inputEstimate = inputEstimate; metrics.account = `slot-${slot.index}`; }
+    sink.setInputTokens?.(inputEstimate);
     let filter = null;
     let thought = '';
     if (payload.stream) filter = createToolTagFilter({ onText: (t) => pushText(t) });
@@ -563,8 +819,9 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
         signal: abortCtl.signal,
         conversation: convOpts.conversation,
         localConversationId: convOpts.localConversationId,
-        onThought: (d) => { if (payload.stream) streamedReal = true; thought += d; pushThought(d); },
-        onText: (d) => { if (payload.stream) streamedReal = true; if (filter) filter.push(d); },
+        attachments,
+        onThought: (d) => { if (payload.stream) streamedReal = true; if (d) markDelta(); thought += d; pushThought(d); },
+        onText: (d) => { if (d) markDelta(); if (payload.stream) streamedReal = true; if (filter) filter.push(d); },
       });
     } catch (err) {
       outcome = { ok: false, errors: [String(err?.message || err)], code: '' };
@@ -572,65 +829,42 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
     return { outcome, filter, thought };
   };
 
-  /** 成功收尾：流式走 SSE 结束序列（标签→tool_use 块）；非流式拼 Anthropic JSON。 */
+  /** 成功收尾：流式走 sink 结束序列（标签→tool_use 块）；非流式交给 sink 输出协议 JSON。 */
   const finishOk = (r) => {
     const outcome = r.outcome;
     const text = String(outcome?.text ?? '');
+    const outputEstimate = estimateTokens(text + r.thought);
+    if (metrics) { metrics.ok = true; metrics.outputTokens = outputEstimate; }
     if (payload.stream) {
-      // 必须在任何 content_block_* 之前开流（写 200 头 + message_start）：
-      // 模型直接吐 <dsh_tool_call> 标签而没先流任何 thought/text 时 sseStarted 仍为 false，
-      // 先发 content_block_* 会导致隐式 200（无 content-type）发出、随后 startSse 的 writeHead
-      // 抛 ERR_HTTP_HEADERS_SENT，客户端收到「无 message_start 的 content_block_*」→
-      // Claude Code 直接报 "Message not found"。
-      startSse();
+      // 必须在任何 content_block_* 之前开流（Anthropic 的 message_start 必须先于块事件）
+      sink.start();
+      sink.closeOpen();
       let hasTool = false;
-      const emitToolUse = (b) => {
-        hasTool = true;
-        closeOpenBlock();
-        const idx = nextIndex++;
-        sendSse(res, 'content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'tool_use', id: b.id, name: b.name, input: {} } });
-        sendSse(res, 'content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'input_json_delta', partial_json: JSON.stringify(b.input || {}) } });
-        sendSse(res, 'content_block_stop', { type: 'content_block_stop', index: idx });
-      };
-      closeOpenBlock();
       const tags = r.filter ? r.filter.finish() : [];
       if (tags.length > 0) {
         for (const b of doubaoTextToAnthropicBlocks(tags.join(''))) {
-          if (b.type === 'tool_use') emitToolUse(b);
+          if (b.type === 'tool_use') { hasTool = true; sink.toolUse(b); }
           else if (b.type === 'text' && b.text) pushText(b.text); // 解析失败的标签按正文补发
         }
       }
-      if (!sseStarted) { startSse(); ensureBlock('text'); }
-      closeOpenBlock();
-      sendSse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: hasTool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { input_tokens: inputEstimate, output_tokens: estimateTokens(text + r.thought) } });
-      sendSse(res, 'message_stop', { type: 'message_stop' });
-      res.end();
+      sink.finish({ blocks: [], stopReason: hasTool ? 'tool_use' : 'end_turn', usage: { inputTokens: inputEstimate, outputTokens: outputEstimate } });
       return;
     }
     const blocks = doubaoTextToAnthropicBlocks(text);
     if (r.thought) blocks.unshift({ type: 'thinking', thinking: r.thought, signature: '' });
     const hasTool = blocks.some((b) => b.type === 'tool_use');
-    json(res, 200, {
-      id: 'msg_' + crypto.randomBytes(8).toString('hex'), type: 'message', role: 'assistant', model: payload.model,
-      content: blocks, stop_reason: hasTool ? 'tool_use' : 'end_turn', stop_sequence: null,
-      usage: { input_tokens: inputEstimate, output_tokens: estimateTokens(text + r.thought) },
-    });
+    sink.finish({ blocks, stopReason: hasTool ? 'tool_use' : 'end_turn', usage: { inputTokens: inputEstimate, outputTokens: outputEstimate } });
   };
 
-  /** 流式已开但上游后续失败：跟 ACP 一致，结束这次响应（无法再换号/回退 ACP）。 */
+  /** 流式已开但上游后续失败：交给 sink 收尾（无法再换号/回退 ACP）。 */
   const finishStreamError = (msg) => {
     console.error(`[doubao-proxy] chat 流式中途失败：${String(msg || '').slice(0, 200)}`);
-    if (!sseStarted) return;
-    try {
-      closeOpenBlock();
-      sendSse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { input_tokens: inputEstimate, output_tokens: 0 } });
-      sendSse(res, 'message_stop', { type: 'message_stop' });
-      res.end();
-    } catch { /* 连接已断 */ }
+    if (metrics) metrics.ok = false;
+    finishChatStreamError(sink, msg, { res });
   };
 
   for (const slot of chatOrder) {
-    if (clientGone) return true;
+    if (clientGone) { if (metrics) metrics.ok = false; return true; }
     let hasCookie = false;
     try { hasCookie = !!(await slot.auth.resolveCookie()); } catch {}
     if (!hasCookie) { chatTried.push(`slot${slot.index}: 未登录`); continue; }
@@ -640,54 +874,86 @@ async function runChatChannel(req, res, payload, { fallback = false, chatModelMo
       : (models.find((m) => m.id === wantModel) || models.find((m) => m.isDefault) || models[0]);
     if (!e) { chatTried.push(`slot${slot.index}: ${chatModelMode ? `模型目录没有 Chat 模式 ${chatModelMode} 模型` : '模型目录为空'}`); continue; }
     const accountKey = `slot-${slot.index}`;
-    const effort = String(payload.metadata?.effort || (chatModelMode ? (e.defaultEffort || 'medium') : 'medium'));
-    const reqMeta = { accountKey, tools: payload.tools || [], system: payload.system, messages, modelId: String(e.id), effort };
-    try { if (!res.headersSent) res.setHeader('x-doubao-account', accountKey); } catch {}
+    const lease = await limiter.acquire(accountKey, { large });
+    if (!lease.ok) {
+      chatTried.push(`${accountKey}: ${lease.reason === 'large_budget' ? '大请求配额已满' : '并发排队超时'}`);
+      continue;
+    }
+    try {
+      const effort = String(payload.metadata?.effort || (chatModelMode ? (e.defaultEffort || 'medium') : 'medium'));
+      const reqMeta = { accountKey, tools: payload.tools || [], system: payload.system, messages, modelId: String(e.id), effort };
+      try { if (!res.headersSent) res.setHeader('x-doubao-account', accountKey); } catch {}
+      let attachments = [];
+      if (hasImages) {
+        try { attachments = await prepareSlotAttachments(slot, payload); }
+        catch (err) {
+          const ie = err instanceof ImageUploadError ? err : new ImageUploadError(String(err?.message || err), { code: 'image_upload_failed', status: 502, stage: 'upload' });
+          if (ie.code === 'invalid_image_input' || ie.code === 'image_too_large') {
+            if (metrics) metrics.ok = false;
+            sink.error(ie.status === 413 ? 413 : 400, { type: 'invalid_request_error', message: ie.message, code: ie.code });
+            return true;
+          }
+          chatTried.push(`slot${slot.index}: 图片处理失败(${ie.code}): ${String(ie.message || '').slice(0, 120)}`);
+          if (metrics) metrics.imageError = { code: ie.code, message: ie.message };
+          continue;
+        }
+      }
 
-    // 1) 续会话：同对话已有服务端会话 → 只发增量文本
-    const hit = findChatConversation(reqMeta);
-    if (hit) {
-      const r1 = await attempt(slot, e, hit.deltaText, {
-        effort,
-        conversation: { conversationId: hit.state.conversationId, sectionId: hit.state.sectionId, lastMessageIndex: hit.state.messageIndex },
-        localConversationId: hit.state.localConversationId,
-      });
-      if (r1.outcome.ok) {
-        chatConversations.set(hit.id, nextChatConversation(hit.state, { info: r1.outcome.conversation, messages, now: Date.now() }));
-        console.error(`[doubao-proxy] 200 chat(reuse ${hit.deltaText.length}字) <- slot${slot.index} (${e.id})`);
-        finishOk(r1);
+      // 1) 续会话：同对话已有服务端会话 → 只发增量文本
+      const hit = hasImages ? undefined : findChatConversation(reqMeta);
+      if (hit) {
+        const r1 = await attempt(slot, e, hit.deltaText, {
+          effort,
+          conversation: { conversationId: hit.state.conversationId, sectionId: hit.state.sectionId, lastMessageIndex: hit.state.messageIndex },
+          localConversationId: hit.state.localConversationId,
+        }, attachments);
+        if (r1.outcome.ok) {
+          chatConversations.set(hit.id, nextChatConversation(hit.state, { info: r1.outcome.conversation, messages, now: Date.now() }));
+          if (metrics) metrics.reuse = true;
+          console.error(`[doubao-proxy] 200 chat(reuse ${hit.deltaText.length}字) <- slot${slot.index} (${e.id})`);
+          finishOk(r1);
+          return true;
+        }
+        chatConversations.delete(hit.id);
+        console.error(`[doubao-proxy] chat 续会话失败，改开新会话：${(r1.outcome.errors || []).join('; ').slice(0, 160)}`);
+        if (payload.stream && (streamedReal || sink.started)) { finishStreamError((r1.outcome.errors || []).join('; ')); return true; }
+        // 没吐过内容：落到下面冷开新会话（同槽）
+      }
+
+      // 2) 冷开新会话：完整压平提示词（按预算裁剪旧历史）
+      const prompt = anthropicToDoubaoPrompt(payload, { maxChars: chatBudget });
+      const localConversationId = `cli-${crypto.randomBytes(8).toString('hex')}`;
+      const r2 = await attempt(slot, e, prompt, { effort, localConversationId }, attachments);
+      if (r2.outcome.ok) {
+        const info = r2.outcome.conversation;
+        if (!hasImages && info && info.conversationId) {
+          const id = `conv_${crypto.randomBytes(6).toString('hex')}`;
+          const base = newChatConversation({ id, accountKey, tools: payload.tools || [], system: payload.system, modelId: String(e.id), effort, localConversationId, messages, now: Date.now() });
+          chatConversations.set(id, nextChatConversation(base, { info, messages, now: Date.now() }));
+          pruneChatConversations();
+        }
+        console.error(`[doubao-proxy] 200 chat <- slot${slot.index} (${e.id}) at ${Date.now()}`);
+        finishOk(r2);
         return true;
       }
-      chatConversations.delete(hit.id);
-      console.error(`[doubao-proxy] chat 续会话失败，改开新会话：${(r1.outcome.errors || []).join('; ').slice(0, 160)}`);
-      if (payload.stream && (streamedReal || sseStarted)) { finishStreamError((r1.outcome.errors || []).join('; ')); return true; }
-      // 没吐过内容：落到下面冷开新会话（同槽）
+      chatTried.push(`slot${slot.index}: ${(r2.outcome.errors || []).join('; ').slice(0, 120)}`);
+      if (payload.stream && (streamedReal || sink.started)) { finishStreamError((r2.outcome.errors || []).join('; ')); return true; }
+    } finally {
+      lease.release();
     }
-
-    // 2) 冷开新会话：完整压平提示词（按预算裁剪旧历史）
-    const prompt = anthropicToDoubaoPrompt(payload, { maxChars: chatBudget });
-    const localConversationId = `cli-${crypto.randomBytes(8).toString('hex')}`;
-    const r2 = await attempt(slot, e, prompt, { effort, localConversationId });
-    if (r2.outcome.ok) {
-      const info = r2.outcome.conversation;
-      if (info && info.conversationId) {
-        const id = `conv_${crypto.randomBytes(6).toString('hex')}`;
-        const base = newChatConversation({ id, accountKey, tools: payload.tools || [], system: payload.system, modelId: String(e.id), effort, localConversationId, messages, now: Date.now() });
-        chatConversations.set(id, nextChatConversation(base, { info, messages, now: Date.now() }));
-        pruneChatConversations();
-      }
-      console.error(`[doubao-proxy] 200 chat <- slot${slot.index} (${e.id}) at ${Date.now()}`);
-      finishOk(r2);
-      return true;
-    }
-    chatTried.push(`slot${slot.index}: ${(r2.outcome.errors || []).join('; ').slice(0, 120)}`);
-    if (payload.stream && (streamedReal || sseStarted)) { finishStreamError((r2.outcome.errors || []).join('; ')); return true; }
   }
 
-  if (clientGone) return true;
+  if (clientGone) { if (metrics) metrics.ok = false; return true; }
   if (fallback) return false; // 直连失败不写响应，交给 ACP 兜底
   if (preferred) { try { if (!res.headersSent) res.setHeader('x-doubao-account', preferred); } catch {} }
-  json(res, 502, { type: 'error', error: { type: 'upstream_error', message: chatTried.length ? `所有豆包账号都失败: ${chatTried.join(' | ')}` : 'doubao error' } });
+  if (metrics) metrics.ok = false;
+  const imgCode = metrics?.imageError?.code;
+  const imgMsg = metrics?.imageError?.message;
+  sink.error(502, {
+    type: 'upstream_error',
+    message: imgMsg && chatTried.length === 0 ? imgMsg : (chatTried.length ? `所有豆包账号都失败: ${chatTried.join(' | ')}` : 'doubao error'),
+    ...(imgCode ? { code: imgCode } : {}),
+  });
   return true;
 }
 
@@ -740,13 +1006,91 @@ async function handleAdminStatus(req, res) {
   json(res, 200, { listen: cfg.listen, slots: out });
 }
 
-/** 模型列表：按当前选中的直连账号槽查豆包模型目录 */
+/** 模型列表：聚合所有已缓存槽目录（不强制打上游）；全空时才回源一次。 */
+async function currentModelList() {
+  let entries = slots.map((slot) => ({ slot: slot.index, models: slot.models || [] }));
+  if (!entries.some((e) => e.models.length > 0)) {
+    const slot = await pickSlot();
+    const models = await ensureModels(slot);
+    entries = [{ slot: slot.index, models }];
+  }
+  return modelListPayload(mergeCatalog(entries));
+}
+
 async function handleModels(req, res) {
-  const slot = await pickSlot();
-  const models = await ensureModels(slot, true);
-  const data = models.map((m) => ({ id: m.id, object: 'model', display_name: m.name, created: 0, owned_by: 'doubao' }));
-  if (data.length === 0) data.push({ id: 'auto', object: 'model', display_name: 'Auto', created: 0, owned_by: 'doubao' });
-  json(res, 200, { object: 'list', data, has_more: false });
+  json(res, 200, await currentModelList());
+}
+
+/** OpenAI 兼容的按 id 取单个模型；需要鉴权（沿用 authOk）。 */
+async function handleModelRetrieve(req, res, rawModelId) {
+  if (!requireOpenAIAuth(req, res)) return;
+  let modelId;
+  try { modelId = decodeURIComponent(rawModelId); }
+  catch { return json(res, 400, openaiErrorBody({ message: 'invalid model id', type: 'invalid_request_error', param: 'model', code: 'invalid_request' })); }
+  const payload = await currentModelList();
+  const model = payload.data.find((m) => m.id === modelId || m.display_name === modelId);
+  if (!model) {
+    return json(res, 404, protocolErrorBody('openai-chat', 404, { message: `model not found: ${modelId}`, type: 'invalid_request_error', code: 'model_not_found', param: 'model' }));
+  }
+  json(res, 200, model);
+}
+
+/** 多账号模型目录合并视图；?refresh=1 强制刷新已登录槽的目录缓存。 */
+async function handleAdminModels(req, res, url) {
+  const force = url.searchParams.get('refresh') === '1';
+  const entries = [];
+  for (const slot of slots) {
+    let models = slot.models || [];
+    try {
+      if (force && await slot.auth.resolveCookie()) models = await ensureModels(slot, true);
+    } catch { /* 单槽刷新失败不影响其它槽 */ }
+    entries.push({ slot: slot.index, models });
+  }
+  json(res, 200, { ...mergeCatalog(entries), generatedAt: new Date().toISOString() });
+}
+
+/** GET /admin/quota[?slot=N]：逐槽汇总官方额度窗口（单槽失败不影响其它槽）。 */
+async function handleAdminQuota(req, res, url) {
+  // 未提供 slot → 全部槽；提供了但非 1..SLOT_COUNT 的整数 → 400 invalid slot
+  const rawSlot = url.searchParams.get('slot');
+  let only = null;
+  if (rawSlot !== null) {
+    if (!/^\d+$/.test(rawSlot)) return json(res, 400, { error: 'invalid slot' });
+    only = Number(rawSlot);
+    if (!Number.isInteger(only) || only < 1 || only > SLOT_COUNT) return json(res, 400, { error: 'invalid slot' });
+  }
+  const list = only === null ? slots : slots.filter((s) => s.index === only);
+  if (only !== null && list.length === 0) return json(res, 400, { error: 'invalid slot' });
+  const out = await Promise.all(list.map(async (slot) => {
+    let cookie = '';
+    try { cookie = await slot.auth.resolveCookie(); } catch { cookie = ''; }
+    if (!cookie) return { slot: slot.index, loggedIn: false, ok: false, windows: [], code: 'not_logged_in', error: '未登录' };
+    try {
+      const view = await fetchQuotaView({
+        cookie, baseUrl: DIRECT_BASE_URL, query: buildQueryParams(slot.auth.deviceParams()).toString(), timeoutMs: quotaTimeoutMs,
+      });
+      return { slot: slot.index, loggedIn: true, ok: true, windows: view.windows, source: view.source, updatedAt: view.updatedAt };
+    } catch (e) {
+      return { slot: slot.index, loggedIn: true, ok: false, windows: [], code: e?.code || 'quota_upstream_error', error: String(e?.message || e).slice(0, 200) };
+    }
+  }));
+  lastBenefits.quota = { generatedAt: new Date().toISOString(), slots: out };
+  return json(res, 200, lastBenefits.quota);
+}
+
+/** POST /admin/checkin：包装 checkin.mjs，返回官方回查状态；超时/失败分类映射 HTTP 状态。 */
+async function handleAdminCheckin(req, res) {
+  let body = {};
+  const raw = (await readBody(req)).toString('utf8').trim();
+  if (raw) {
+    try { body = JSON.parse(raw); } catch { return json(res, 400, { ok: false, code: 'invalid_json', error: 'invalid json' }); }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { ok: false, code: 'invalid_json', error: 'invalid json' });
+  }
+  const result = await checkinService.runCheckin({ dryRun: body.dryRun === true });
+  lastBenefits.checkin = { at: result.at || new Date().toISOString(), result };
+  if (result.code === 'checkin_timeout') return json(res, 504, result);
+  if (result.code === 'checkin_failed' || result.code === 'checkin_invalid_output') return json(res, 502, result);
+  return json(res, 200, result);
 }
 
 async function handleBalances(req, res) {
@@ -813,7 +1157,12 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   try {
     if (url.pathname === '/v1/messages' && req.method === 'POST') return await handleMessages(req, res);
+    if (url.pathname === '/v1/chat/completions' && req.method === 'POST') return await handleChatCompletions(req, res);
+    if (url.pathname === '/v1/responses' && req.method === 'POST') return await handleResponses(req, res);
+    if (url.pathname === '/v1/responses/compact' && req.method === 'POST') return await handleResponsesCompact(req, res);
+    if (url.pathname.startsWith('/v1/responses/')) return await handleResponsesResource(req, res, url);
     if (url.pathname === '/v1/models' && req.method === 'GET') return await handleModels(req, res);
+    if (url.pathname.startsWith('/v1/models/') && req.method === 'GET') return await handleModelRetrieve(req, res, url.pathname.slice('/v1/models/'.length));
     if (url.pathname === '/v1/messages/count_tokens' && req.method === 'POST') {
       let cp = null; try { cp = JSON.parse((await readBody(req)).toString('utf8')); } catch {}
       const ctText = cp ? (anthropicToAcpPrompt(cp) + JSON.stringify(cp.tools || [])) : '';
@@ -825,6 +1174,14 @@ const server = http.createServer(async (req, res) => {
       if (!authOk(req)) return json(res, 401, { error: 'invalid doubao api key' });
       if (url.pathname === '/admin/status') return await handleAdminStatus(req, res);
       if (url.pathname === '/admin/balances') return await handleBalances(req, res);
+      if (url.pathname === '/admin/usage' && req.method === 'GET') return json(res, 200, usageLog.summary({ days: Number(url.searchParams.get('days') || 7) }));
+      if (url.pathname === '/admin/models' && req.method === 'GET') return await handleAdminModels(req, res, url);
+      if (url.pathname === '/admin/quota' && req.method === 'GET') return await handleAdminQuota(req, res, url);
+      if (url.pathname === '/admin/checkin' && req.method === 'POST') return await handleAdminCheckin(req, res);
+      if (url.pathname === '/admin/benefits' && req.method === 'GET') {
+        if (!(cfg.benefits && cfg.benefits.enabled === true)) return json(res, 404, { error: 'not found' });
+        return json(res, 200, { enabled: true, quota: lastBenefits.quota, checkin: lastBenefits.checkin });
+      }
       if (url.pathname === '/admin/accounts') return await handleAdminAccounts(req, res);
       if (url.pathname === '/admin/logout' && req.method === 'POST') {
         const slotIdx = Number(url.searchParams.get('slot') || '1');

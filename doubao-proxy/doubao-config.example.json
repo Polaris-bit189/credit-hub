@@ -3,5 +3,17 @@
   "apiKey": "doubao-local-key",
   "slots": 3,
   "chatTools": "expert",
-  "chatTimeoutMs": 300000
+  "chatTimeoutMs": 300000,
+  "limits": {
+    "perSlotConcurrency": 2,
+    "queueTimeoutMs": 120000,
+    "largeRequestBytes": 131072,
+    "largeRequestBudget": 6,
+    "largeRequestWindowMs": 120000
+  },
+  "quotaTimeoutMs": 20000,
+  "checkinTimeoutMs": 200000,
+  "benefits": {
+    "enabled": false
+  }
 }
