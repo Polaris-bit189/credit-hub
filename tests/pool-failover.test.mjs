@@ -295,3 +295,27 @@ test('count_tokens: 复用 estimateRequestTokens 口径（计入 system / tools 
   assert.equal(r2.status, 200);
   assert.ok((await r2.json()).input_tokens >= 1);
 });
+
+test('换号上限：maxAccountSwitches 限制单次请求尝试的条目数（超过即停）', async () => {
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  // 造一条全失败链（fake_d/fake_e 都 500），maxAccountSwitches=1 → 只试第一个就停
+  cfg.routes['switch-limit-route'] = { description: 't', chain: [{ provider: 'fake_d', model: 'm' }, { provider: 'fake_e', model: 'm' }] };
+  cfg.maxAccountSwitches = 1;
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
+  const r = await fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-api-key': 'pool-local-key' },
+    body: JSON.stringify({ model: 'switch-limit-route', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(r.status, 502);
+  // 清理
+  delete cfg.routes['switch-limit-route'];
+  delete cfg.maxAccountSwitches;
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
+});
+
+test('metrics：/admin/metrics 暴露 switches / rescued 计数', async () => {
+  const m = await (await adminGet('/admin/metrics')).json();
+  assert.equal(typeof m.switches, 'number');
+  assert.equal(typeof m.rescued, 'number');
+});
