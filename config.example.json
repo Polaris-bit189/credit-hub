@@ -97,5 +97,11 @@
         { "provider": "minimax", "model": "MiniMax-M3.1-Flash" }
       ]
     }
+  },
+  "panels": {
+    "panel:code-review": {
+      "members": ["pool-main", "pool-minimax"],
+      "merge": "pool-main"
+    }
   }
 }
