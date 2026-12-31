@@ -67,6 +67,7 @@
   "routes": {
     "pool-main": {
       "description": "主力：GINKA free(时段) → Loomy(每日积分) → MiniMax(每日积分) → WorkBuddy → 豆包 → 付费兜底 apikey_1/2（未填 key 自动跳过）",
+      "aliases": ["deepseek", "main"],
       "chain": [
         {
           "provider": "ginka_free",
