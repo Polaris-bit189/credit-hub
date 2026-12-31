@@ -13,6 +13,8 @@ Claude Code 等客户端只认一个 `ANTHROPIC_BASE_URL`，credit-hub 负责按
 - **上下文上限学习**：上游报 `prompt is too long` 时记录其上限，之后估算超限的请求直接跳过换下一家；全链装不下回 400 让客户端压缩。
 - **流式透传**：SSE 原样透传，支持 OpenAI 兼容上游（自动做 Anthropic ⇄ OpenAI 协议转换，含流式）。
 - **管理页 `/ui`**：全局概览条、每源卡片（余额 / 账号 / 模型选择）、链路视图、签到与自检报告；「添加账号」弹窗里可以真正完成各源的加号流程（扫码 / 短信 / 设备码 / OAuth / API Key）。
+- **用量监测**：每次经过额度池的 `/v1/messages` 请求收尾都会写入 `<DATA_DIR>/usage/usage-YYYY-MM-DD.jsonl`（北京时间按天分文件，**落盘持久化、重启不丢**），记录路由 / 上游 / 模型 / 账号 / 成功失败 / 输入输出与缓存 Token / 耗时 / 首字耗时；上游响应 usage 里若回传 `credit` / `credits` / `points` 也会记录，并**按上游分别汇总积分消耗**（`creditsByProvider`，各家单位不同、不跨上游合计；`credits` 口径不混算），WorkBuddy 经 `workbuddy-api-proxy` 透传上游真实 `usage.credit`；provider 可用 `creditUnit` 覆盖单位名。豆包 / Loomy / MiniMax 没有逐请求积分回传时，由后台每 `usage.balancePollMs`（默认 3 分钟）只读采集余额快照，按「余额下降 = 消耗、上升 = 补充」做**余额快照估算**（账本 `<DATA_DIR>/usage/credit-balance-YYYY-MM-DD.jsonl`，事件标注 `estimated:true` / `source:'balance_delta'`，Loomy 的 daily 跨天重置不计消耗）；估算同样**按上游分开、不跨上游合计**，上游已回传逐请求精确积分（如 WorkBuddy）时保留精确值、估算不覆盖。`/ui` 的「用量」页提供今日 / 近 7 日 / 近 30 日 / 全部范围的总览指标、按上游分开的积分消耗卡片、Token 趋势图（今日按小时）、按上游 / 模型 / 账号 / 路由明细，以及可按结果与上游过滤的最近请求列表；`GET /admin/usage` 与 `GET /admin/usage/recent` 提供同源 JSON。
+  调用日志同样落盘：`logs/pool-access.log`（成功请求元数据，4MB 轮转保留 2 份）与 `logs/pool-errors.log`（错误，2MB 轮转保留 2 份）；**不记录请求/响应正文**。完整调用记录（含失败、Token、耗时、积分）以 `usage/usage-*.jsonl` 为准，默认保留 90 天。
 - **自动运维**：每日 08:30 自动跑签到 + 全量自检（`lib/selfcheck.mjs`），对可修复项自动动手（清过期冷却、清误标耗尽、重跑签到、刷新临期 token、拉起挂掉的本机下游）。
 
 ## 拓扑
@@ -62,8 +64,12 @@ ANTHROPIC_API_KEY=<config.json 里的 poolApiKey>
 | `listen` | 监听地址，默认 `127.0.0.1:8799` |
 | `poolApiKey` | 池级密钥：`/v1/messages`、`/admin/*`、`/ui-data` 的 `x-api-key` / `Authorization: Bearer` 都认它。缺失时一律拒绝 |
 | `defaultRoute` | 请求里的 model 不在 `routes` 时落到的 route |
-| `providers.<name>` | `type`（`anthropic` / `openai`）、`baseUrl`、`apiKey`、`model`；`window` 写在 chain 条目上；`placeholder: true` 表示付费兜底槽（没 key 时静默跳过）；`accountsKind` + `accountsFile` 启用多账号池 |
+| `providers.<name>` | `type`（`anthropic` / `openai`）、`baseUrl`、`apiKey`、`model`；`window` 写在 chain 条目上；`placeholder: true` 表示付费兜底槽（没 key 时静默跳过）；`accountsKind` + `accountsFile` 启用多账号池；可选 `creditUnit` 覆盖该上游积分单位名 |
 | `routes.<name>.chain` | 有序 `{ provider, model?, window? }` 数组，越靠前优先级越高 |
+| `usage.retentionDays` | 用量账本按天保留的天数（默认 90，`0` 表示永不清理）；账本位于 `<DATA_DIR>/usage/` |
+| `usage.balancePollMs` | 豆包 / Loomy / MiniMax 余额快照采集间隔（毫秒，默认 `180000` = 3 分钟，`0` 关闭；小于 1 分钟按 1 分钟）；估算账本 `<DATA_DIR>/usage/credit-balance-*.jsonl` |
+
+`<DATA_DIR>` 默认是源码根目录，可用环境变量 `CREDIT_HUB_DATA` 指到别处（测试或隔离部署）。
 
 改 `config.json` 无需重启（读盘带 mtime 缓存）；写入（页面 / `POST /admin/model`）走 tmp+rename 原子写并校验结构。
 
@@ -85,7 +91,7 @@ ANTHROPIC_API_KEY=<config.json 里的 poolApiKey>
 
 ### 豆包通道能力补齐（M3）
 
-- **图片输入**：Anthropic `image`（base64 / url）、OpenAI Chat `image_url`、Responses `input_image` 三协议均支持；仅 `image/png|jpeg|webp|gif` 且 ≤10MB，校验 base64 字节魔数与声明类型一致；非法图片返回 400（带 `error.param`）。三协议统一经 canonical `{type:'image',source}`，直连 Chat 按账号上传到豆包资源接口（`/alice/resource/prepare_upload` + ImageX + `/alice/resource/register`，`<DATA_DIR>/image-upload` 无落盘）。ACP Task 通道不支持图片输入，带图片的 ACP 请求返回 400 `code=images_not_supported`；图片请求不复用旧 Chat 会话。
+- **图片输入**：Anthropic `image`（base64 / url）、OpenAI Chat `image_url`、Responses `input_image` 三协议均支持；仅 `image/png|jpeg|webp|gif` 且 ≤10MB，校验 base64 字节魔数与声明类型一致；非法图片返回 400（带 `error.param`）。三协议统一经 canonical `{type:'image',source}`，直连 Chat 按账号上传到豆包资源接口（`/alice/resource/prepare_upload` + ImageX + `/alice/resource/register`，图片数据仅在内存处理、不落盘）。ACP Task 通道不支持图片输入，带图片的 ACP 请求返回 400 `code=images_not_supported`；URL 图片由服务端代取，仅允许公网 http(s) 地址（拒绝回环/私网/链路本地及跳转到此类地址；仅面向本地可信调用方，请勿直接暴露公网）。图片请求不复用旧 Chat 会话。
 - **额度与签到**：`GET /admin/quota`（`x-api-key`，可 `?slot=N`）逐槽查询官方额度窗口（`quota/summary`，空窗口回退 `overview`），返回 `{generatedAt, slots:[{slot,loggedIn,ok,windows,code?,error?}]}`；`POST /admin/checkin`（`x-api-key`，body 可 `{dryRun:true}`）包装 `checkin.mjs`，返回 `{ok,at,slots:[{slot,ok,state,credit,continuousDays,message}]}`，超时 504 `checkin_timeout`、失败 502；`GET /admin/benefits` 仅在 `doubao-config.json` 的 `benefits.enabled=true` 时返回最近一次 quota/checkin 快照。`checkin.mjs` 支持 `DOUBAO_PROXY_DATA`/`DOUBAO_PROXY_CONFIG` 隔离数据目录与配置（隔离下不探测宿主登录态）。
 - **pool 数据透出**：`/ui-data` 的 `doubao` 保留旧字段 `models`/`slots`，新增 `usage`（`/admin/usage?days=7` 摘要）与 `catalog`（`/admin/models` 合并目录）；`lib/selfcheck.mjs` 的 `accounts.doubao` detail 追加每槽明细（`slot1:500，slot2:未登录`），extra 增加 `doubaoSlots`/`doubaoUsage`。
 
@@ -125,7 +131,9 @@ ANTHROPIC_API_KEY=<config.json 里的 poolApiKey>
 | `/admin/checkin` | POST | poolApiKey | 手动跑 `checkin.py` |
 | `/admin/selfcheck` | GET/POST | poolApiKey | 查看 / 手动触发自检与自修 |
 | `/admin/reset-cooldown` | POST | poolApiKey | 清冷却、上下文上限、粘性、余额缓存 |
-| `/ui-data` | GET | poolApiKey | 管理页聚合数据 |
+| `/admin/usage` | GET | poolApiKey | 用量聚合（`?days=1|7|30|0`，`0`=全部；可选 `since`/`until`） |
+| `/admin/usage/recent` | GET | poolApiKey | 最近请求明细（`days/ok/provider/model/route/account/outcome/q/limit/offset`） |
+| `/ui-data` | GET | poolApiKey | 管理页聚合数据（含 `usage.today` 今日用量摘要） |
 | `/ui`、`/ui/styles.css`、`/ui/app.js` | GET | 无 | 管理页静态资源（页面不含密钥） |
 | `/health` | GET | 无 | 健康检查 |
 
@@ -141,6 +149,8 @@ lib/                     业务模块（见 docs/architecture.md）
   config.mjs config-actions.mjs health.mjs failover.mjs upstream.mjs upstream-errors.mjs
   daily-mark.mjs tokens.mjs context-limits.mjs stickiness.mjs accounts.mjs
   openai-adapter.mjs account-add.mjs http-util.mjs ui-data.mjs logger.mjs
+  usage.mjs              用量账本 + SSE/JSON 嗅探 + 聚合查询
+  credit-balances.mjs    豆包 / Loomy / MiniMax 余额快照采集 + 差分估算（与 usage 账本合并）
   selfcheck.mjs selfcheck-report.mjs selfcheck-host.mjs
   repair-planner.mjs repair-actions.mjs repair-store.mjs repair-worker.mjs
 web/                     管理页（index.html / styles.css / app.js）
@@ -152,6 +162,7 @@ loomy-auth.mjs loomy-client.mjs loomy-login.mjs loomy-login-server.mjs loomy-wec
 tests/                   node:test 单测与集成测
 docs/                    架构说明与接口契约
 config.example.json      配置模板（复制为 config.json 后填 key）
+usage/                   运行时生成的用量账本（按天 JSONL，不入库）
 ```
 
 ## 测试

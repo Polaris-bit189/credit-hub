@@ -60,6 +60,15 @@ export const CORE_MCP_TOOLS = Object.freeze([
   'TodoWrite', 'NotebookEdit', 'WebFetch', 'WebSearch',
 ])
 
+/** 大小写不敏感的核心工具名集合：兼容 Claude Code（大驼峰）与 OpenCode/Codex 等（小写/下划线）。 */
+const CORE_MCP_TOOL_NAMES_LOWER = new Set([
+  ...CORE_MCP_TOOLS.map((n) => n.toLowerCase()),
+  'list', 'apply_patch', 'patch', 'todoread', 'question', 'skill', 'lsp', 'codesearch',
+  'shell', 'exec_command', 'read_file', 'write_file', 'edit_file', 'list_dir', 'search_files', 'find_files',
+])
+/** 当客户端工具名完全不在核心名单里时，最多兜底注入的工具数（避免 tool_count=0）。 */
+const MAX_FALLBACK_MCP_TOOLS = 16
+
 const sha1 = (text) => createHash('sha1').update(String(text)).digest('hex')
 
 /**
@@ -343,7 +352,10 @@ export function createAcpRunner({ getConfig, log = {} } = {}) {
   /** 一轮新会话：起 ACP + 注入 MCP 工具 + prompt，等到第一次工具调用或最终回答。 */
   async function startSessionAndPrompt(state, task) {
     const config = getConfig() || {}
-    const cwd = config.workspace || process.cwd()
+    const cwd = resolveAcpWorkspace(config.workspace, process.cwd())
+    if (config.workspace && cwd !== config.workspace) {
+      warn(`ACP 工作目录不存在（${config.workspace}），已回退到 ${cwd}`)
+    }
     const bridgeTools = toBridgeTools(task.tools)
 
     let bridge
@@ -370,13 +382,25 @@ export function createAcpRunner({ getConfig, log = {} } = {}) {
     }
     state.bridge = bridge
     if (mcpServers.length === 0) {
-      settleTurn(state, { type: 'error', message: '工具桥接不可用，无法注入 MCP 工具' })
+      settleTurn(state, { type: 'error', message: '工具桥接不可用，无法注入 MCP 工具', localError: true })
       closeSession(state, 'bridge_unavailable')
       return
     }
 
     let session
+    let sessionStarted = false
     try {
+      if (task.signal?.aborted) {
+        settleTurn(state, { type: 'error', message: '客户端已断开连接', localError: true })
+        closeSession(state, 'client_aborted')
+        return
+      }
+      const onAbort = () => {
+        if (state.closed || state.turn?.settled) return
+        settleTurn(state, { type: 'error', message: '客户端已断开连接', localError: true })
+        closeSession(state, 'client_aborted')
+      }
+      task.signal?.addEventListener?.('abort', onAbort, { once: true })
       session = await openAcpSession({
         command: findCliCommand(config),
         cwd,
@@ -385,6 +409,7 @@ export function createAcpRunner({ getConfig, log = {} } = {}) {
         model: task.model || '',
         effort: mapEffort(task.effort),
         timeoutMs: (Number(config.timeoutSeconds) || 600) * 1000,
+        signal: task.signal,
         onActivity: (activity) => handleAcpActivity(state, activity),
         onPermissionRequest: () => true,
         env: task.env,
@@ -395,7 +420,25 @@ export function createAcpRunner({ getConfig, log = {} } = {}) {
         return
       }
       state.session = session
-      await session.start()
+      // 豆包 CLI 守护进程冷启动时可能尚未拉取完 permissionOptions，首次 session/new 会短暂报
+      // ACP -32602「所选权限模式不可用」；退避重试两次即可等守护进程就绪，避免误判账号故障。
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await session.start()
+          sessionStarted = true
+          break
+        } catch (startErr) {
+          if (attempt >= 3 || state.closed || task.signal?.aborted || !isTransientPermissionUnavailable(startErr)) {
+            throw startErr
+          }
+          warn(`ACP session/new 冷启动权限模式暂不可用（第 ${attempt} 次），2s 后重试`)
+          await new Promise((r) => setTimeout(r, 2000))
+        }
+      }
+      if (state.closed) {
+        try { session.close() } catch { /* 已关闭 */ }
+        return
+      }
       touchIdle(state)
       // 工具通过 MCP 注入（mcp__acp_<hash>__dsh_*），必须告诉模型这条约定，否则它会退回内置 Bash
       const guide = task.guide || ''
@@ -405,7 +448,7 @@ export function createAcpRunner({ getConfig, log = {} } = {}) {
       warn(`ACP 调用失败：${message}`)
       if (state.closed) return
       state.dead = true
-      settleTurn(state, { type: 'error', message })
+      settleTurn(state, { type: 'error', message, localError: !sessionStarted })
       closeSession(state, 'error')
       try { session?.close() } catch { /* 已关闭 */ }
     }
@@ -636,55 +679,79 @@ export function clipDescription(text) {
   return `${s.slice(0, MAX_TOOL_DESCRIPTION_CHARS - 1).trimEnd()}…`
 }
 
-/**
- * 把 Claude Code 的 tools 声明转成 MCP 工具描述（tool-bridge 要 { name, description, parameters }），
- * 工具名统一加 dsh_ 前缀。
- *
- * 只保留核心工具走 MCP 原生注入（$CORE_MCP_TOOLS 里的，参数复杂、模型高频调用）；
- * 其余几十个 MCP/插件工具不逐个注入 schema——全量注入实测把 toolsJson 撑到 ~188k 字符，
- * 把历史预算挤到 ~57k 并拖慢每轮推理。降级为文本清单的说明由 buildToolGuide 输出，
- * tool-bridge 侧不设白名单（whitelist: []），模型按清单里的名字调用仍可执行。
- */
-export function toBridgeTools(tools) {
-  if (!Array.isArray(tools)) return []
-  const core = new Set(CORE_MCP_TOOLS)
-  return tools
-    .filter((t) => t && typeof t.name === 'string' && t.name !== '' && core.has(t.name))
-    .map((t) => ({
-      name: t.name.startsWith(TOOL_PREFIX) ? t.name : `${TOOL_PREFIX}${t.name}`,
-      description: clipDescription(t.description),
-      parameters: t.input_schema && typeof t.input_schema === 'object' ? t.input_schema : { type: 'object', properties: {} },
-    }))
+function splitBridgeTools(allTools) {
+  const valid = (Array.isArray(allTools) ? allTools : []).filter((t) => t && typeof t.name === 'string' && t.name !== '')
+  let coreTools = valid.filter((t) => CORE_MCP_TOOL_NAMES_LOWER.has(t.name.toLowerCase()))
+  let extraTools = valid.filter((t) => !CORE_MCP_TOOL_NAMES_LOWER.has(t.name.toLowerCase()))
+  if (coreTools.length === 0 && valid.length > 0) {
+    coreTools = valid.slice(0, MAX_FALLBACK_MCP_TOOLS)
+    extraTools = valid.slice(MAX_FALLBACK_MCP_TOOLS)
+  }
+  return { valid, coreTools, extraTools }
 }
 
-/** 剥掉 dsh_ 前缀，返回给 Claude Code 的 tool_use 用原始工具名（Bash/Read/...）。 */
+/**
+ * 把客户端的 tools 声明转成 MCP 工具描述（tool-bridge 要 { name, description, parameters }），
+ * 工具名统一加 dsh_ 前缀。
+ *
+ * 只保留核心工具走 MCP 原生注入（大小写不敏感匹配，兼容 Claude Code 与 OpenCode 等客户端）；
+ * 若一个核心名都没命中则兜底注入前 16 个工具，避免 MCP 注册 0 个工具。
+ * 其余非核心工具降级为 buildToolGuide 里的文本清单，tool-bridge 侧不设白名单（whitelist: []）。
+ */
+export function toBridgeTools(tools) {
+  const { coreTools } = splitBridgeTools(tools)
+  return coreTools.map((t) => ({
+    name: t.name.startsWith(TOOL_PREFIX) ? t.name : `${TOOL_PREFIX}${t.name}`,
+    description: clipDescription(t.description),
+    parameters: t.input_schema && typeof t.input_schema === 'object' ? t.input_schema : { type: 'object', properties: {} },
+  }))
+}
+
+/** 剥掉 dsh_ 前缀，返回给客户端的 tool_use 用原始工具名（Bash/bash/Read/read/...）。 */
 export function stripPrefix(name) {
   return typeof name === 'string' && name.startsWith(TOOL_PREFIX) ? name.slice(TOOL_PREFIX.length) : name
 }
 
 /** 告诉模型：核心工具是 MCP 注入的（走 mcp__acp_<hash>__dsh_<name>），其余工具只给清单。 */
 export function buildToolGuide(allTools) {
-  const tools = (Array.isArray(allTools) ? allTools : []).filter((t) => t && typeof t.name === 'string' && t.name !== '')
-  if (tools.length === 0) return ''
-  const core = new Set(CORE_MCP_TOOLS)
-  const coreTools = tools.filter((t) => core.has(t.name))
-  const extraTools = tools.filter((t) => !core.has(t.name))
+  const { valid, coreTools, extraTools } = splitBridgeTools(allTools)
+  if (valid.length === 0) return ''
   const lines = []
   lines.push('\n\n[本机工具注入说明]')
   if (coreTools.length > 0) {
     const prefixed = coreTools.map((t) => (t.name.startsWith(TOOL_PREFIX) ? t.name : `${TOOL_PREFIX}${t.name}`))
-    lines.push(`本会话通过 MCP 服务器 dsh-tools 原生注入了 ${prefixed.length} 个核心工具：${prefixed.join('、')}。`)
+    const mappings = coreTools.map((t) => {
+      const p = t.name.startsWith(TOOL_PREFIX) ? t.name : `${TOOL_PREFIX}${t.name}`
+      return p === t.name ? p : `${t.name}→${p}`
+    })
+    lines.push(`本会话通过 MCP 服务器 dsh-tools 原生注入了 ${prefixed.length} 个核心工具：${prefixed.join('、')}（对应客户端工具名：${mappings.join('、')}）。`)
     lines.push(`它们在会话里的真实函数名形如 mcp__acp_<会话哈希>__${prefixed[0]}（前缀 dsh_ 保留，不要省略）；尖括号部分是占位符，禁止把带 * 或 < > 的名字原样调用。`)
-    lines.push('如果当前工具列表里能直接看到以 mcp__acp_ 开头的函数，直接调用它；若看不到，先用工具发现能力（tool_search 等）查找到再调用。')
+    lines.push('当你需要执行命令、读写或搜索本机文件时：若当前工具列表里还看不到以 mcp__acp_ 开头的函数，必须先调用 tool_search 搜索 "dsh_" 加载上述 MCP 工具，然后再调用对应的 mcp__acp_<哈希>__dsh_* 函数。')
   }
   if (extraTools.length > 0) {
     // 非核心工具不注入 schema，只列名字 + 首句描述（省 token），模型按名字直接调用仍会路由到桥接。
     const listed = extraTools.map((t) => `${t.name}（${clipDescription(t.description).split(/[.。]/)[0] || '工具'}）`).join('；')
     lines.push(`此外还有 ${extraTools.length} 个本机工具（未注入 schema，如需用按同一种 mcp__acp_<会话哈希>__dsh_<name> 形式直接调用即可）：${listed}。`)
   }
-  lines.push('禁止调用豆包内置的 Bash / PowerShell / 文件读写 / 联网搜索等内置工具，也不要用内置工具试错；本会话的本机操作必须且只能走上述 MCP 工具。')
+  lines.push('严格禁止调用豆包内置的 Bash / PowerShell / 文件读写 / 联网搜索等内置工具，也不要用内置工具试错；本会话的一切本机操作必须且只能走上述 MCP 工具。')
   lines.push('不需要调用工具时正常回答即可。')
   return lines.join('\n')
+}
+
+/** 豆包 CLI 守护进程冷启动时短暂报的权限模式未就绪错误（可退避重试）。 */
+export function isTransientPermissionUnavailable(error) {
+  const msg = String(error?.message || error || '')
+  return /所选权限模式不可用|permission mode is unavailable/i.test(msg)
+}
+
+/**
+ * 解析 ACP 子进程的工作目录：优先用配置的目录（必须真实存在），
+ * 否则回退到 fallback（默认当前工作目录），避免 Windows spawn 因 cwd 不存在报误导性 ENOENT。
+ */
+export function resolveAcpWorkspace(workspace, fallback = process.cwd()) {
+  const candidate = typeof workspace === 'string' ? workspace.trim() : ''
+  if (candidate !== '' && existsSync(candidate)) return candidate
+  return fallback
 }
 
 export { flattenAnthropicMessages }

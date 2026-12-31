@@ -3,6 +3,10 @@
   "listen": "127.0.0.1:8799",
   "poolApiKey": "pool-local-key",
   "defaultRoute": "pool-main",
+  "usage": {
+    "retentionDays": 90,
+    "balancePollMs": 180000
+  },
   "providers": {
     "ginka_free": {
       "type": "anthropic",

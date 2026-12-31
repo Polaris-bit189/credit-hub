@@ -107,3 +107,42 @@ test('selfcheck: accounts.doubao 明细扩展（槽位列表 + 用量摘要）�
     assert.deepEqual(c.doubaoUsage, { days: 7, total: 4, ok: 3, errors: 1 });
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+
+test('ui-data: usage/catalog 失败回退不写入缓存，下游恢复后下一次 data() 立即重试', async () => {
+  const dir = tmpDir();
+  let fail = true;
+  let usageCalls = 0;
+  let catalogCalls = 0;
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.includes('127.0.0.1:8791/v1/models')) return jsonResp(200, { data: [{ id: 'm1' }] });
+    if (u.includes('127.0.0.1:8791/admin/balances')) return jsonResp(200, { slots: [] });
+    if (u.includes('/admin/usage?days=7')) {
+      usageCalls += 1;
+      if (fail) throw new TypeError('usage down');
+      return jsonResp(200, { days: 7, total: 2, ok: 2, errors: 0 });
+    }
+    if (u.includes('/admin/models')) {
+      catalogCalls += 1;
+      if (fail) return jsonResp(500, {});
+      return jsonResp(200, { count: 1, models: [{ id: 'm1' }] });
+    }
+    return jsonResp(503, {});
+  };
+  try {
+    const svc = createUiService({
+      getCfg: () => ({ providers: { doubao: { apiKey: 'k' } } }),
+      describeRoutes: () => ({}), isGinkaExhausted: () => false, stateDir: dir, fetchImpl,
+    });
+    const d1 = await svc.data();
+    assert.deepEqual(d1.doubao.usage, { days: 7, total: 0, ok: 0, errors: 0 });
+    assert.deepEqual(d1.doubao.catalog, { count: 0, models: [] });
+    fail = false;
+    const d2 = await svc.data();
+    assert.equal(d2.doubao.usage.total, 2);
+    assert.equal(d2.doubao.catalog.count, 1);
+    assert.equal(usageCalls, 2, 'failed usage must not be cached');
+    assert.equal(catalogCalls, 2, 'failed catalog must not be cached');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

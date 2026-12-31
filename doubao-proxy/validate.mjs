@@ -3,7 +3,7 @@
  *
  * 策略：结构错误直接 400 并给 param 点路径；Anthropic 中本模块不处理但客户端常传的参数
  * 记入 IGNORED_ANTHROPIC_PARAMS（原样透传、由通道忽略）；未知 content block 类型显式拒绝，
- * 避免静默丢内容；image block 在 M1 明确报「图片输入尚未支持」（M3 接入）。
+ * 避免静默丢内容；image block 校验 source（base64/URL、大小与魔数，规则见 core/request.mjs）。
  */
 import { RequestValidationError, validateAnthropicImageSource } from './core/request.mjs';
 export { RequestValidationError };

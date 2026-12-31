@@ -17,6 +17,8 @@ wb_cookies.txt
 # 运行时状态与日志
 logs/
 state/
+/usage/
+doubao-proxy/usage/
 *.log
 *.log.*
 watchdog.lock
