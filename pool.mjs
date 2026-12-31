@@ -36,6 +36,13 @@
  */
 import { createPoolApp } from './lib/app.mjs';
 
+/* --doctor：离线体检（读 config + 各账号/状态文件，输出可读结论后退出；不监听端口、不打上游） */
+if (process.argv.includes('--doctor')) {
+  const { runDoctor } = await import('./lib/doctor.mjs');
+  const code = runDoctor();
+  process.exit(code);
+}
+
 const app = createPoolApp();
 
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => app.shutdown());
