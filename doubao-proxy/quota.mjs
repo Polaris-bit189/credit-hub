@@ -7,7 +7,8 @@ import { execFile } from 'node:child_process';
 export const QUOTA_SUMMARY_PATH = '/alice/commerce/sale/subscription/quota/summary/';
 export const QUOTA_OVERVIEW_PATH = '/alice/commerce/sale/subscription/overview/';
 export const QUOTA_TIMEOUT_MS = 20000;
-export const CHECKIN_TIMEOUT_MS = 200000;
+// 默认 6 分钟：两槽最坏情况各 180s，再留余量；可用 doubao-config.json 的 checkinTimeoutMs 覆盖。
+export const CHECKIN_TIMEOUT_MS = 360000;
 
 export class QuotaError extends Error {
   constructor(message, { code = 'quota_upstream_error', status = 502 } = {}) {
@@ -171,10 +172,12 @@ export async function fetchQuotaView({ cookie, baseUrl = 'https://www.doubao.com
 }
 
 export function createCheckinService({ execImpl = execFile, scriptPath, cwd, timeoutMs = CHECKIN_TIMEOUT_MS, now = () => Date.now() } = {}) {
-  let inFlight = null;
+  // 按 dryRun 分键：试运行与真实签到是两回事，不能互相复用 in-flight
+  const inFlight = new Map();
   function runCheckin({ dryRun = false } = {}) {
-    if (inFlight) return inFlight;
-    inFlight = new Promise((resolve) => {
+    const key = dryRun ? 'dry' : 'real';
+    if (inFlight.has(key)) return inFlight.get(key);
+    const p = new Promise((resolve) => {
       let settled = false;
       const done = (result) => { if (settled) return; settled = true; resolve(result); };
       const args = [scriptPath, ...(dryRun ? ['--dry-run'] : [])];
@@ -197,8 +200,9 @@ export function createCheckinService({ execImpl = execFile, scriptPath, cwd, tim
           return done({ ok: parsed.slots.length > 0 && parsed.slots.every((s) => s && s.ok === true), at, slots: parsed.slots });
         });
       } catch (e) { done({ ok: false, slots: [], code: 'checkin_failed', error: String(e?.message || e).slice(0, 200) }); }
-    }).finally(() => { inFlight = null; });
-    return inFlight;
+    }).finally(() => { inFlight.delete(key); });
+    inFlight.set(key, p);
+    return p;
   }
   return { runCheckin };
 }

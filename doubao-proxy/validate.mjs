@@ -1,9 +1,9 @@
 /**
- * 请求参数校验（M1：Anthropic Messages）。纯函数、无 IO。
+ * 请求参数校验：Anthropic Messages（M1）+ OpenAI Chat / Responses（M2）。纯函数、无 IO。
  *
  * 策略：结构错误直接 400 并给 param 点路径；Anthropic 中本模块不处理但客户端常传的参数
  * 记入 IGNORED_ANTHROPIC_PARAMS（原样透传、由通道忽略）；未知 content block 类型显式拒绝，
- * 避免静默丢内容；image block 在 M1 明确报「图片输入尚未支持」（M3 接入）。
+ * 避免静默丢内容；image block 由 validateAnthropicImageSource 校验（M3 起支持合法图片）。
  */
 import { RequestValidationError, validateAnthropicImageSource } from './core/request.mjs';
 export { RequestValidationError };

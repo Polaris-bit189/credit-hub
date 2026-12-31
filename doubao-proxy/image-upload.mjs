@@ -4,14 +4,14 @@
  * 纯 Node 内置模块；fetch/now/uuid 可注入，便于单测。Cookie 只发豆包 API，ImageX/存储域名只带短时 STS 签名。
  */
 import crypto from 'node:crypto';
+import { IMAGE_MIME_TYPES, MAX_IMAGE_BYTES, sniffImageMime } from './core/request.mjs';
 
-export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+export { IMAGE_MIME_TYPES, MAX_IMAGE_BYTES };
 export const IMAGE_UPLOAD_TIMEOUT_MS = 30000;
 export const IMAGE_UPLOAD_PATHS = Object.freeze({
   prepare: '/alice/resource/prepare_upload',
   register: '/alice/resource/register',
 });
-const IMAGE_MIME_TYPES = Object.freeze(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
 export class ImageUploadError extends Error {
   constructor(message, { code = 'image_upload_failed', status = 0, stage = '' } = {}) {
@@ -41,13 +41,7 @@ export function crc32Hex(bytes) {
   return ((crc ^ 0xffffffff) >>> 0).toString(16).padStart(8, '0');
 }
 
-function sniffMime(buf) {
-  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) return 'image/png';
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
-  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
-  if (buf.length >= 6 && (buf.toString('ascii', 0, 6) === 'GIF87a' || buf.toString('ascii', 0, 6) === 'GIF89a')) return 'image/gif';
-  return '';
-}
+const sniffMime = sniffImageMime;
 
 export function allowedUploadHost(host, { imagex = false } = {}) {
   if (typeof host !== 'string' || host === '' || /[/@:]/.test(host)) {
@@ -165,7 +159,40 @@ function readWithSignal(startRead, signal) {
   return Promise.race([read, aborted]).finally(() => { signal?.removeEventListener('abort', onAbort); });
 }
 
-export async function resolveImageSource(source, { fetchImpl = (...a) => fetch(...a), timeoutMs = 20000, maxBytes = MAX_IMAGE_BYTES } = {}) {
+/** 该主机是否属于本机 / 内网（SSRF 防护：服务端替客户端拉 URL 时禁止访问）。 */
+export function isPrivateHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === 'localhost' || h.endsWith('.localhost') || h === 'localhost.localdomain') return true;
+  if (h === '0.0.0.0' || h === '::' || h === '::1') return true;
+  // IPv4（含点分十进制）
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;              // link-local
+    if (a === 172 && b >= 16 && b <= 31) return true;     // 172.16.0.0/12
+    if (a === 192 && b === 168) return true;              // 192.168.0.0/16
+    if (a === 100 && b >= 64 && b <= 127) return true;    // CGNAT 100.64.0.0/10
+    return false;
+  }
+  // IPv6：ULA fc00::/7、link-local fe80::/10、映射的 IPv4 形式 ::ffff:127.0.0.1
+  if (h.includes(':')) {
+    if (/^f[cd]/.test(h) || /^fe[89ab]/.test(h)) return true;
+    const mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(h);
+    if (mapped) return isPrivateHost(mapped[1]);
+    return false;
+  }
+  return false;
+}
+
+function assertPublicUrl(u, stage = 'input') {
+  if (isPrivateHost(u.hostname)) {
+    throw new ImageUploadError('不支持的图片 URL：不允许访问本机或内网地址', { code: 'invalid_image_input', status: 400, stage });
+  }
+}
+
+export async function resolveImageSource(source, { fetchImpl = (...a) => fetch(...a), timeoutMs = 20000, maxBytes = MAX_IMAGE_BYTES, allowPrivateHost = false, maxRedirects = 5 } = {}) {
   if (!source || typeof source !== 'object') throw new ImageUploadError('不支持的图片 source', { code: 'invalid_image_input', status: 400, stage: 'input' });
   if (source.type === 'base64') {
     return validateImageBytes({ data: Buffer.from(String(source.data || ''), 'base64'), mimeType: String(source.media_type || '').toLowerCase(), maxBytes });
@@ -178,13 +205,34 @@ export async function resolveImageSource(source, { fetchImpl = (...a) => fetch(.
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new ImageUploadError('不支持的图片 URL 协议', { code: 'invalid_image_input', status: 400, stage: 'input' });
   }
+  // SSRF 防护：手动跟重定向，每一跳都重新校验主机（防止公网 URL 302 到内网）
+  if (!allowPrivateHost) assertPublicUrl(parsed);
   const controller = new AbortController();
   const timer = setTimeout(() => { try { controller.abort(); } catch {} }, timeoutMs);
   try {
     let res;
+    let current = parsed;
     try {
-      res = await fetchImpl(url, { method: 'GET', redirect: 'follow', signal: controller.signal });
+      for (let hop = 0; ; hop++) {
+        res = await fetchImpl(current.toString(), { method: 'GET', redirect: 'manual', signal: controller.signal });
+        const st = Number(res?.status || 0);
+        if (st >= 300 && st < 400) {
+          const loc = res?.headers?.get?.('location') || '';
+          if (!loc) break;
+          if (hop >= maxRedirects) throw new ImageUploadError('图片下载重定向次数过多', { code: 'image_download_failed', status: 502, stage: 'download' });
+          let next;
+          try { next = new URL(loc, current); } catch { throw new ImageUploadError('不支持的图片 URL', { code: 'invalid_image_input', status: 400, stage: 'input' }); }
+          if (next.protocol !== 'http:' && next.protocol !== 'https:') {
+            throw new ImageUploadError('不支持的图片 URL 协议', { code: 'invalid_image_input', status: 400, stage: 'input' });
+          }
+          if (!allowPrivateHost) assertPublicUrl(next, 'download');
+          current = next;
+          continue;
+        }
+        break;
+      }
     } catch (e) {
+      if (e instanceof ImageUploadError) throw e;
       if (isAbortError(e)) throw new ImageUploadError('图片下载超时', { code: 'image_timeout', status: 504, stage: 'download' });
       throw new ImageUploadError('图片下载失败', { code: 'image_download_failed', status: 502, stage: 'download' });
     }

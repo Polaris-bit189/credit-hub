@@ -12,7 +12,7 @@
     "largeRequestWindowMs": 120000
   },
   "quotaTimeoutMs": 20000,
-  "checkinTimeoutMs": 200000,
+  "checkinTimeoutMs": 360000,
   "benefits": {
     "enabled": false
   }

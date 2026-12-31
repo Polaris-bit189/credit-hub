@@ -453,6 +453,7 @@ export const DIRECT_AGENT_MODE = '2'
  * @param {number} [input.sandboxAuthType] - CLI permission → sandbox_auth_type（默认 0 ask_always）。
  * @param {string} [input.localConversationId] - 指定本地会话 id（首轮传固定值以便后续续轮引回）。
  * @param {{ conversationId: string, sectionId?: string, lastMessageIndex?: number }} [input.conversation] - 续轮的服务端会话。
+ * @param {Array<object>} [input.attachments] - 直连 Chat 的上游附件块（block_type:10052 attachment_block）；带图片时由 image-upload.mjs 上传后传入。
  */
 export function buildCompletionPayload({ text, model, effort, device = {}, now = Date.now(), uuid = randomUUID, workspace = '', sandboxAuthType = 0, localConversationId: localConversationIdIn = '', conversation = undefined, attachments = [] } = {}) {
   const item = model ?? {}
