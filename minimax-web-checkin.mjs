@@ -235,20 +235,33 @@ async function main() {
     }catch(e){return 'ok'}})()`)
     await delay(1200)
 
-    // 1) 打开账号菜单（真实鼠标点击）
-    const trig = JSON.parse(await cdp.evalJs(`(()=>{const e=document.querySelector('[data-testid="sidebar-user-menu-trigger"]');if(!e)return 'null';const r=e.getBoundingClientRect();return JSON.stringify({x:r.x+r.width/2,y:r.y+r.height/2})})()`))
-    if (!trig) { console.log('  ❌ 找不到账号菜单触发器'); results.push({ name: label, ok: false, msg: 'no trigger' }); continue }
-    await cdp.clickAt(trig.x, trig.y)
-    await delay(2500)
-
-    // 2) 点「每日签到」
-    const item = JSON.parse(await cdp.evalJs(`(()=>{
+    // 1) 打开账号菜单（真实鼠标点击）；菜单项异步渲染，轮询等待它出现（最多 ~10s），
+    //    失败时重新点一次触发器再等（上一次实测第 2/3 个号 reload 后菜单没渲染出来就报 no menu item）
+    const findMenuTrigger = `(()=>{const e=document.querySelector('[data-testid="sidebar-user-menu-trigger"]');if(!e)return 'null';const r=e.getBoundingClientRect();return JSON.stringify({x:r.x+r.width/2,y:r.y+r.height/2})})()`
+    const findMenuItem = `(()=>{
       const i=[...document.querySelectorAll('.matrix-menu-item, .ant-dropdown-menu-item')].filter(e=>(e.innerText||'').replace(/\\s+/g,'').trim()==='每日签到');
       if(!i.length) return 'null';
       const r=i[i.length-1].getBoundingClientRect();
       return JSON.stringify({x:r.x+r.width/2,y:r.y+r.height/2});
-    })()`))
-    if (!item) { console.log('  ❌ 菜单里没有「每日签到」'); results.push({ name: label, ok: false, msg: 'no menu item' }); continue }
+    })()`
+    const waitMenuItem = async (tries, stepMs) => {
+      for (let k = 0; k < tries; k++) {
+        await delay(stepMs)
+        const raw = await cdp.evalJs(findMenuItem)
+        if (raw && raw !== 'null' && raw !== 'ERR') { try { return JSON.parse(raw) } catch {} }
+      }
+      return null
+    }
+    let item = null
+    let menuAttempts = 0
+    for (let attempt = 0; attempt < 2 && !item; attempt++) {
+      menuAttempts = attempt + 1
+      const trig = JSON.parse(await cdp.evalJs(findMenuTrigger))
+      if (!trig) { await delay(1500); continue }
+      await cdp.clickAt(trig.x, trig.y)
+      item = await waitMenuItem(attempt === 0 ? 12 : 8, 500)  // 第一次 6s，重试 4s
+    }
+    if (!item) { console.log(`  ❌ 菜单里没有「每日签到」（尝试 ${menuAttempts} 次）`); results.push({ name: label, ok: false, msg: 'no menu item', menuAttempts }); continue }
     await cdp.clickAt(item.x, item.y)
 
     // 3) 等面板渲染

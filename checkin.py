@@ -313,6 +313,7 @@ def minimax_checkin(acct, ui_results=None):
     3) 无 web 会话时回退 OAuth（agent.minimax.cn）接口。
     """
     uid = str(acct.get("uid"))
+    ui_fallback = False  # UI 结果说未入账时置 True，继续走下面的接口路径复核
     if ui_results and uid in ui_results:
         r = ui_results[uid]
         if r.get("ok"):
@@ -320,9 +321,21 @@ def minimax_checkin(acct, ui_results=None):
             free = after.get("free")
             if r.get("skipped"):
                 return {"ok": True, "skipped": "今日已签", "via": "web-ui", "credit_remain": free}
-            return {"ok": True, "points": 400, "day_no": (after.get("today") or {}).get("day_no"),
-                    "msg": "签到成功", "via": "web-ui", "verified": True, "credit_remain": free}
-        return {"ok": False, "msg": r.get("msg") or "浏览器签到未入账", "via": "web-ui", "verified": False}
+            # UI 点了签到按钮 ≠ 服务端真入账：today.status 仍不是 3（可领）说明回执成功但未落账。
+            # 这种情况不直接记成功，回退到接口路径再确认一次（或至少标 verified:false）。
+            today_status = (after.get("today") or {}).get("status")
+            if today_status is not None and today_status != 3:
+                ui_fallback = True
+            else:
+                return {"ok": True, "points": 400, "day_no": (after.get("today") or {}).get("day_no"),
+                        "msg": "签到成功", "via": "web-ui", "verified": True, "credit_remain": free}
+        else:
+            msg = r.get("msg") or "浏览器签到未入账"
+            if r.get("menuAttempts"):
+                msg = f"{msg}（菜单重试 {r.get('menuAttempts')} 次）"
+            return {"ok": False, "msg": msg, "via": "web-ui", "verified": False}
+    if ui_fallback:
+        print(f"  [minimax] {uid} UI 签到未入账，回退接口路径复核")
     sess = minimax_web_sessions().get(str(acct.get("uid")))
     if sess:
         try:
@@ -471,7 +484,10 @@ def main():
     # MiniMax 网页签到（真实 UI 点「签到得 400」；接口 claim 对部分账号只回执不落账）
     minimax_ui = minimax_web_ui_checkin()
     for uid, ur in minimax_ui.items():
-        print(f"  [minimax-web-ui] {uid} {ur.get('skipped') or ('已入账' if ur.get('ok') else '未入账')}")
+        detail = ur.get('skipped') or ('已入账' if ur.get('ok') else (ur.get('msg') or '未入账'))
+        if ur.get('menuAttempts'):
+            detail += f"（菜单重试 {ur.get('menuAttempts')} 次）"
+        print(f"  [minimax-web-ui] {uid} {detail}")
 
     # 组装待签队列：rem 越小越先签；None/未登录排后
     queue = []
@@ -544,6 +560,14 @@ def main():
         out['doubao_checkin'] = {'error': str(e)[:200]}
 
     out['queue'] = results
+    # 签到汇总（可观测性）：成功 / 跳过 / 失败 / 未入账（verified=false）
+    out['summary'] = {
+        'total': len(results),
+        'ok': sum(1 for r in results if r.get('ok') and not r.get('skipped')),
+        'skipped': sum(1 for r in results if r.get('skipped')),
+        'failed': sum(1 for r in results if not r.get('ok')),
+        'unverified': sum(1 for r in results if r.get('ok') and r.get('verified') is False),
+    }
     out['ginka'] = gk
     # 兼容旧字段 /ui 读
     out['workbuddy'] = {
