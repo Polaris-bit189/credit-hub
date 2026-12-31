@@ -33,6 +33,10 @@ doubao-proxy/.codebuddy/
 .codebuddy/
 .gateway/
 doubao-auth-*.json
+.doubao-vault.key
+doubao-proxy/.doubao-vault.key
+doubao-proxy/response-replay.key
+response-replay.key
 
 # SDD 工作区快照（本地过程文件，不入库）
 .superpowers/
@@ -45,3 +49,6 @@ doubao-auth-*.json
 Thumbs.db
 # 本机 doubao-proxy 配置（模板是 doubao-config.example.json）
 doubao-proxy/doubao-config.json
+
+# 文档层（过程文档/计划/进度不入库；既有已跟踪文档不受影响）
+docs/

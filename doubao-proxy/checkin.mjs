@@ -13,17 +13,21 @@ import { createDirectAuth } from './direct-auth.js';
 import { runBrowserCheckin } from './checkin-browser.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DATA_DIR = process.env.DOUBAO_PROXY_DATA || __dirname;
+const CONFIG_PATH = process.env.DOUBAO_PROXY_CONFIG || path.join(__dirname, 'doubao-config.json');
+const isolated = !!process.env.DOUBAO_PROXY_DATA;
 let SLOT_COUNT = Number(process.env.DOUBAO_SLOTS || 0);
 if (!SLOT_COUNT) {
-  try { SLOT_COUNT = Number(JSON.parse(readFileSync(new URL('./doubao-config.json', import.meta.url), 'utf8')).slots) || 2; } catch { SLOT_COUNT = 2; }
+  try { SLOT_COUNT = Number(JSON.parse(readFileSync(CONFIG_PATH, 'utf8')).slots) || 2; } catch { SLOT_COUNT = 2; }
 }
 const dryRun = process.argv.includes('--dry-run');
 const slots = [];
 
 for (let i = 1; i <= SLOT_COUNT; i++) {
   const auth = createDirectAuth({
-    statePath: path.join(__dirname, `doubao-auth-${i}.json`),
+    statePath: path.join(DATA_DIR, `doubao-auth-${i}.json`),
     getConfig: () => ({ checkinCookie: '' }),
+    ...(isolated ? { discoverCookie: async () => undefined, loadCliSession: () => undefined, queryCliDevice: () => undefined } : {}),
   });
   let cookie = '';
   try { cookie = await auth.resolveCookie(); } catch {}

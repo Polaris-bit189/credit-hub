@@ -67,6 +67,28 @@ ANTHROPIC_API_KEY=<config.json 里的 poolApiKey>
 
 改 `config.json` 无需重启（读盘带 mtime 缓存）；写入（页面 / `POST /admin/model`）走 tmp+rename 原子写并校验结构。
 
+### 豆包通道加固（M1）
+
+- **凭证加密**：`doubao-proxy/doubao-auth-<slot>.json` 以 AES-256-GCM 加密落盘（信封 `{"format":"doubao-auth-vault/aes256gcm/v1",...}`），密钥为同目录 `.doubao-vault.key`（32 字节、0600，不入库）；旧明文账号文件首次读取自动迁移。密钥丢失后需删除对应账号文件重新扫码。
+- **参数校验**：`/v1/messages` 对空 `messages`、非法 role/block、缺失 `tool_use_id`/`tool_use.name`、非法 `tools` 定义返回 400（Anthropic 错误形状，带 `error.param`）；`image` 块在 M1 明确报错（M3 接入图片输入）。
+- **限额**：`doubao-config.json` 可选 `limits`（`perSlotConcurrency` / `queueTimeoutMs` / `largeRequestBytes` / `largeRequestBudget` / `largeRequestWindowMs`），每账号并发满员排队、超时跳过该槽，大请求按窗口预算跳过。
+- **用量**：请求收尾写 `<DOUBAO_PROXY_DATA>/usage/doubao-usage-YYYY-MM-DD.jsonl`（北京时间，保留 30 天），`GET /admin/usage?days=7`（`x-api-key`）查看按天/渠道/模型/账号汇总。
+- **模型目录**：`GET /admin/models?refresh=1`（`x-api-key`）返回跨账号合并目录（`slots` / `default_for_slots` / `efforts` / `agentModes`）；`GET /v1/models` 改为聚合已缓存目录。
+
+### 豆包通道三协议（M2）
+
+- **三协议共用通道**：`/v1/messages`（Anthropic）、`POST /v1/chat/completions`（OpenAI Chat Completions）、`POST /v1/responses`（OpenAI Responses）都经内部规范请求（`doubao-proxy/core/request.mjs`）→ 同一 Chat/ACP 通道、会话复用、262144 字符预算、限额与用量账本；协议层只做编解码（`core/openai-chat.mjs`、`core/responses.mjs`），不复制上游逻辑。
+- **OpenAI Chat Completions**：支持 `messages`（system/developer/user/assistant/tool）、`tools`/`tool_choice`、`reasoning_effort`、`stream`（`chat.completion.chunk` 序列 + `stream_options.include_usage` + `data: [DONE]`）、`reasoning_content`、`tool_calls`、`usage`；未知/不支持字段返回 400（`error.code=unsupported_parameter`）与 OpenAI 错误形状 `{error:{message,type,param,code}}`。
+- **OpenAI Responses**：`POST /v1/responses` 支持 `input`（字符串/消息项/`function_call`/`function_call_output`/`reasoning`/`compaction`）、`instructions`、`tools`、`reasoning.effort`、`stream`（`response.created → output_item.* → response.completed`）、`store`（默认 true，内存缓存 TTL 1h / 最多 128 条 / 64MiB；`store:false` 不写缓存）、`include:["reasoning.encrypted_content"]`。
+- **Responses 跟进**：`GET/DELETE /v1/responses/{id}`、`GET /v1/responses/{id}/input_items`、`previous_response_id`、`POST /v1/responses/compact`（生成摘要并返回加密 `compaction` 项）；思考/压缩回放密钥为 `<DOUBAO_PROXY_DATA>/response-replay.key`（32 字节、0600，AES-256-GCM；令牌绑定 API Key 哈希/模型/类型，24h 过期；删除后旧令牌失效且需重新生成）。
+- **鉴权与模型**：所有 `/v1/chat/completions`、`/v1/responses*`、`GET /v1/models/{id}` 走 `x-api-key` 或 `Authorization: Bearer`；`GET /v1/models` 兼容原形状不变，新增按 id 取单个模型（未知名 404 `model_not_found`）。
+
+### 豆包通道能力补齐（M3）
+
+- **图片输入**：Anthropic `image`（base64 / url）、OpenAI Chat `image_url`、Responses `input_image` 三协议均支持；仅 `image/png|jpeg|webp|gif` 且 ≤10MB，校验 base64 字节魔数与声明类型一致；非法图片返回 400（带 `error.param`）。三协议统一经 canonical `{type:'image',source}`，直连 Chat 按账号上传到豆包资源接口（`/alice/resource/prepare_upload` + ImageX + `/alice/resource/register`，`<DATA_DIR>/image-upload` 无落盘）。ACP Task 通道不支持图片输入，带图片的 ACP 请求返回 400 `code=images_not_supported`；图片请求不复用旧 Chat 会话。
+- **额度与签到**：`GET /admin/quota`（`x-api-key`，可 `?slot=N`）逐槽查询官方额度窗口（`quota/summary`，空窗口回退 `overview`），返回 `{generatedAt, slots:[{slot,loggedIn,ok,windows,code?,error?}]}`；`POST /admin/checkin`（`x-api-key`，body 可 `{dryRun:true}`）包装 `checkin.mjs`，返回 `{ok,at,slots:[{slot,ok,state,credit,continuousDays,message}]}`，超时 504 `checkin_timeout`、失败 502；`GET /admin/benefits` 仅在 `doubao-config.json` 的 `benefits.enabled=true` 时返回最近一次 quota/checkin 快照。`checkin.mjs` 支持 `DOUBAO_PROXY_DATA`/`DOUBAO_PROXY_CONFIG` 隔离数据目录与配置（隔离下不探测宿主登录态）。
+- **pool 数据透出**：`/ui-data` 的 `doubao` 保留旧字段 `models`/`slots`，新增 `usage`（`/admin/usage?days=7` 摘要）与 `catalog`（`/admin/models` 合并目录）；`lib/selfcheck.mjs` 的 `accounts.doubao` detail 追加每槽明细（`slot1:500，slot2:未登录`），extra 增加 `doubaoSlots`/`doubaoUsage`。
+
 ## 管理页与账号添加
 
 管理页静态资源在 `web/`：`index.html` + `styles.css` + `app.js`，由 `pool.mjs` 托管在 `/ui`（`/ui/styles.css`、`/ui/app.js`）。

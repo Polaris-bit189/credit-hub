@@ -454,7 +454,7 @@ export const DIRECT_AGENT_MODE = '2'
  * @param {string} [input.localConversationId] - 指定本地会话 id（首轮传固定值以便后续续轮引回）。
  * @param {{ conversationId: string, sectionId?: string, lastMessageIndex?: number }} [input.conversation] - 续轮的服务端会话。
  */
-export function buildCompletionPayload({ text, model, effort, device = {}, now = Date.now(), uuid = randomUUID, workspace = '', sandboxAuthType = 0, localConversationId: localConversationIdIn = '', conversation = undefined } = {}) {
+export function buildCompletionPayload({ text, model, effort, device = {}, now = Date.now(), uuid = randomUUID, workspace = '', sandboxAuthType = 0, localConversationId: localConversationIdIn = '', conversation = undefined, attachments = [] } = {}) {
   const item = model ?? {}
   const itemId = item.itemId !== undefined && item.itemId !== null && String(item.itemId) !== '' ? String(item.itemId) : ''
   const modelItemKey = item.modelItemKey !== undefined && item.modelItemKey !== null && String(item.modelItemKey) !== ''
@@ -590,7 +590,7 @@ export function buildCompletionPayload({ text, model, effort, device = {}, now =
     },
   }
 
-  return {
+  const payload = {
     client_meta: {
       local_conversation_id: localConversationId,
       conversation_id: isContinuation ? String(conversation.conversationId) : '',
@@ -613,6 +613,13 @@ export function buildCompletionPayload({ text, model, effort, device = {}, now =
     user_context: [],
     ext,
   }
+  if (Array.isArray(attachments) && attachments.length > 0) {
+    payload.messages[0].content_block.unshift({
+      block_type: 10052, block_id: uuid(), parent_id: '', meta_info: [], extra_info: {}, append_fields: [],
+      content: { attachment_block: { attachments }, pc_event_block: '' },
+    })
+  }
+  return payload
 }
 
 /**
@@ -949,7 +956,7 @@ export function createDirectClient({
    * @param {string} [options.localConversationId] - 指定本地会话 id（首轮固定值，便于后续续轮引回）
    * @param {{ conversationId: string, sectionId?: string, lastMessageIndex?: number }} [options.conversation] - 续轮的服务端会话
    */
-  async function chatStream({ text, model, effort, cookie, device, signal, onText, onThought, onProgress, localConversationId = '', conversation = undefined, followAsync: followAsyncOpt = false } = {}) {
+  async function chatStream({ text, model, effort, cookie, device, signal, onText, onThought, onProgress, localConversationId = '', conversation = undefined, attachments = [], followAsync: followAsyncOpt = false } = {}) {
     let useCookie = typeof cookie === 'string' && cookie !== '' ? cookie : ''
     if (useCookie === '') {
       try { useCookie = await auth.resolveCookie() } catch { useCookie = '' }
@@ -960,7 +967,7 @@ export function createDirectClient({
     const dev = device ?? auth.deviceParams()
     const url = `${baseUrl}/chat/completion?${buildChatQueryParams(dev).toString()}`
     const cfg = typeof getConfig === 'function' ? (getConfig() ?? {}) : {}
-    const payload = buildCompletionPayload({ text, model, effort, device: dev, now: now(), workspace: typeof cfg.workspace === 'string' ? cfg.workspace : '', localConversationId, conversation })
+    const payload = buildCompletionPayload({ text, model, effort, device: dev, now: now(), workspace: typeof cfg.workspace === 'string' ? cfg.workspace : '', localConversationId, conversation, attachments })
     const response = await fetchImpl(url, {
       method: 'POST',
       headers: chatHeadersFor(useCookie),
@@ -1135,6 +1142,7 @@ export function createDirectClient({
             onProgress: text => task?.onActivity?.({ kind: 'progress', text }),
             localConversationId: task?.localConversationId || '',
             conversation: task?.conversation,
+            attachments: task?.attachments || [],
             followAsync: task?.followAsync === true,
           })
           rateLimitCooldownUntil = 0
