@@ -410,7 +410,7 @@ async function prepareSlotAttachments(slot, payload) {
   if (!cookie) throw new ImageUploadError('豆包账号未登录，无法上传图片', { code: 'image_login_required', status: 401, stage: 'upload' });
   const attachments = [];
   for (const block of blocks) {
-    const image = await resolveImageSource(block.source, { fetchImpl: fetch });
+    const image = await resolveImageSource(block.source);
     const up = await imageUploader.upload({
       cookie, image, queryParams: buildQueryParams(slot.auth.deviceParams()),
     });

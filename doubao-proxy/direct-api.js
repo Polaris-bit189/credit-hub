@@ -453,6 +453,7 @@ export const DIRECT_AGENT_MODE = '2'
  * @param {number} [input.sandboxAuthType] - CLI permission → sandbox_auth_type（默认 0 ask_always）。
  * @param {string} [input.localConversationId] - 指定本地会话 id（首轮传固定值以便后续续轮引回）。
  * @param {{ conversationId: string, sectionId?: string, lastMessageIndex?: number }} [input.conversation] - 续轮的服务端会话。
+ * @param {Array<object>} [input.attachments] - 已上传图片附件（attachmentOf 产物）；非空时写入 block_type:10052 附件块。
  */
 export function buildCompletionPayload({ text, model, effort, device = {}, now = Date.now(), uuid = randomUUID, workspace = '', sandboxAuthType = 0, localConversationId: localConversationIdIn = '', conversation = undefined, attachments = [] } = {}) {
   const item = model ?? {}

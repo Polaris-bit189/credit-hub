@@ -21,6 +21,11 @@ if (!SLOT_COUNT) {
   try { SLOT_COUNT = Number(JSON.parse(readFileSync(CONFIG_PATH, 'utf8')).slots) || 2; } catch { SLOT_COUNT = 2; }
 }
 const dryRun = process.argv.includes('--dry-run');
+// 父进程（/admin/checkin）按总预算回收子进程；按槽数缩放单槽预算并留出收尾余量，
+// 避免多槽串行时第一槽卡满导致整个子进程被杀、拿不到其余槽的结果。
+const TOTAL_TIMEOUT_MS = Number(process.env.DOUBAO_CHECKIN_TIMEOUT_MS) > 0 ? Number(process.env.DOUBAO_CHECKIN_TIMEOUT_MS) : 200000;
+const TIMEOUT_MARGIN_MS = Math.min(10000, Math.floor(TOTAL_TIMEOUT_MS * 0.1));
+const SLOT_TIMEOUT_MS = Math.max(1000, Math.min(180000, Math.floor((TOTAL_TIMEOUT_MS - TIMEOUT_MARGIN_MS) / Math.max(1, SLOT_COUNT))));
 const slots = [];
 
 for (let i = 1; i <= SLOT_COUNT; i++) {
@@ -36,7 +41,7 @@ for (let i = 1; i <= SLOT_COUNT; i++) {
     continue;
   }
   try {
-    const r = await runBrowserCheckin(cookie, { dryRun, timeoutMs: 180000 });
+    const r = await runBrowserCheckin(cookie, { dryRun, timeoutMs: SLOT_TIMEOUT_MS });
     const ok = r.state === 'signed' || r.state === 'already';
     slots.push({
       slot: i,

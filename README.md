@@ -85,7 +85,7 @@ ANTHROPIC_API_KEY=<config.json 里的 poolApiKey>
 
 ### 豆包通道能力补齐（M3）
 
-- **图片输入**：Anthropic `image`（base64 / url）、OpenAI Chat `image_url`、Responses `input_image` 三协议均支持；仅 `image/png|jpeg|webp|gif` 且 ≤10MB，校验 base64 字节魔数与声明类型一致；非法图片返回 400（带 `error.param`）。三协议统一经 canonical `{type:'image',source}`，直连 Chat 按账号上传到豆包资源接口（`/alice/resource/prepare_upload` + ImageX + `/alice/resource/register`，`<DATA_DIR>/image-upload` 无落盘）。ACP Task 通道不支持图片输入，带图片的 ACP 请求返回 400 `code=images_not_supported`；图片请求不复用旧 Chat 会话。
+- **图片输入**：Anthropic `image`（base64 / url）、OpenAI Chat `image_url`、Responses `input_image` 三协议均支持；仅 `image/png|jpeg|webp|gif` 且 ≤10MB，校验 base64 字节魔数与声明类型一致；非法图片返回 400（带 `error.param`）。三协议统一经 canonical `{type:'image',source}`，直连 Chat 按账号上传到豆包资源接口（`/alice/resource/prepare_upload` + ImageX + `/alice/resource/register`，图片数据仅在内存处理、不落盘）。ACP Task 通道不支持图片输入，带图片的 ACP 请求返回 400 `code=images_not_supported`；URL 图片由服务端代取，仅允许公网 http(s) 地址（拒绝回环/私网/链路本地及跳转到此类地址；仅面向本地可信调用方，请勿直接暴露公网）。图片请求不复用旧 Chat 会话。
 - **额度与签到**：`GET /admin/quota`（`x-api-key`，可 `?slot=N`）逐槽查询官方额度窗口（`quota/summary`，空窗口回退 `overview`），返回 `{generatedAt, slots:[{slot,loggedIn,ok,windows,code?,error?}]}`；`POST /admin/checkin`（`x-api-key`，body 可 `{dryRun:true}`）包装 `checkin.mjs`，返回 `{ok,at,slots:[{slot,ok,state,credit,continuousDays,message}]}`，超时 504 `checkin_timeout`、失败 502；`GET /admin/benefits` 仅在 `doubao-config.json` 的 `benefits.enabled=true` 时返回最近一次 quota/checkin 快照。`checkin.mjs` 支持 `DOUBAO_PROXY_DATA`/`DOUBAO_PROXY_CONFIG` 隔离数据目录与配置（隔离下不探测宿主登录态）。
 - **pool 数据透出**：`/ui-data` 的 `doubao` 保留旧字段 `models`/`slots`，新增 `usage`（`/admin/usage?days=7` 摘要）与 `catalog`（`/admin/models` 合并目录）；`lib/selfcheck.mjs` 的 `accounts.doubao` detail 追加每槽明细（`slot1:500，slot2:未登录`），extra 增加 `doubaoSlots`/`doubaoUsage`。
 

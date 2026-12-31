@@ -53,6 +53,7 @@ function makeWorker(env, { llmReply, stateOn = false, applied = [], recheckResul
     readErrors: () => ['e1'],
     llmEnv: () => ({ baseUrl: 'http://127.0.0.1:8799', poolApiKey: 'pool-local-key', internalToken: 'tok', route: 'pool-main' }),
     repairStore,
+    now: () => Date.UTC(2026, 11, 30, 1, 0),
     stateExec: {
       probe: async () => ({ ok: stateOn, status: stateOn ? 200 : 429, detail: stateOn ? '' : 'busy' }),
       clearCooldown: async (p) => { autoCalls.push({ type: 'clear_cooldown', provider: p }); return { ok: true, detail: `cleared ${p}` }; },

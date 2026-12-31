@@ -228,3 +228,32 @@ test('quota: fetchQuotaView 响应体挂起受 timeoutMs 约束返回 quota_time
     return true;
   });
 });
+
+
+test('quota: createCheckinService dryRun 与真实签到并发互不复用 in-flight，并向子进程传总超时预算', async () => {
+  const argsSeen = [];
+  const optsSeen = [];
+  const releases = [];
+  const svc = createCheckinService({
+    scriptPath: 's.mjs', cwd: '.', timeoutMs: 1000,
+    execImpl: (cmd, args, opts, cb) => {
+      argsSeen.push(args);
+      optsSeen.push(opts);
+      releases.push(() => cb(null, JSON.stringify({ slots: [{ slot: 1, ok: true, state: args.includes('--dry-run') ? 'pending' : 'signed' }] }), ''));
+    },
+  });
+  const pReal = svc.runCheckin();
+  const pDry = svc.runCheckin({ dryRun: true });
+  const pDry2 = svc.runCheckin({ dryRun: true });
+  assert.equal(argsSeen.length, 2, 'real and dry-run must spawn separately');
+  assert.equal(argsSeen[0].includes('--dry-run'), false);
+  assert.equal(argsSeen[1].includes('--dry-run'), true);
+  assert.equal(pDry, pDry2, 'same dryRun mode still reuses in-flight');
+  assert.equal(optsSeen[0].env.DOUBAO_CHECKIN_TIMEOUT_MS, '1000');
+  releases[1]();
+  releases[0]();
+  const [rReal, rDry, rDry2] = await Promise.all([pReal, pDry, pDry2]);
+  assert.equal(rReal.slots[0].state, 'signed');
+  assert.equal(rDry.slots[0].state, 'pending');
+  assert.equal(rDry2, rDry);
+});
