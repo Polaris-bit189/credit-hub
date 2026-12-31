@@ -44,9 +44,12 @@ function reportWithMajor() {
 
 /** 构造 worker：LLM 由 fetchImpl 注入，stateExec / applyCfg / recheck 都由测试提供 */
 function makeWorker(env, { llmReply, stateOn = false, applied = [], recheckResult = null } = {}) {
-  const repairStore = createRepairStore({ stateDir: env.stateDir, configPath: env.configPath, now: () => Date.UTC(2026, 11, 30, 1, 0), quota: { maxDiagnosesPerDay: 10, maxConfigApprovalsPerDay: 10 } });
+  // 与 repairStore 同一个固定时钟：worker.decide() 也按它判过期，否则会拿真实时间把提议判过期
+  const now = () => Date.UTC(2026, 11, 30, 1, 0);
+  const repairStore = createRepairStore({ stateDir: env.stateDir, configPath: env.configPath, now, quota: { maxDiagnosesPerDay: 10, maxConfigApprovalsPerDay: 10 } });
   const autoCalls = [];
   const worker = createRepairWorker({
+    now,
     getCfg: () => JSON.parse(fs.readFileSync(env.configPath, 'utf8')),
     describeRoutes: () => ({ 'pool-main': [{ provider: 'ginka_free', skip: null }] }),
     getRouteUsability: () => ({}),
