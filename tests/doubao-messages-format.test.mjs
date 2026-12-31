@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   HARNESS_FRAMING,
   TOOL_FORCE_FIRST_TURN,
+  TOOL_CONTINUE_TEXT,
   anthropicToAcpPrompt,
   buildAcpPrompt,
   anthropicToDoubaoPrompt,
@@ -26,7 +27,10 @@ test('anthropicToDoubaoPrompt: 含系统段与 dsh_tool_call 协议；无历史 
     tools,
   });
   assert.ok(withHistory.includes('<dsh_tool_call>'));
-  assert.ok(!withHistory.includes(TOOL_FORCE_FIRST_TURN));
+  // 静态工具要求不随轮次变化，历史里有 tool_use 时仍保留（保证 append-only 前缀稳定）
+  assert.ok(withHistory.includes(TOOL_FORCE_FIRST_TURN));
+  assert.ok(withHistory.includes(TOOL_CONTINUE_TEXT));
+  assert.ok(withHistory.indexOf('[可用工具（JSON Schema）]') < withHistory.indexOf('[助手]'));
 });
 
 test('anthropicToAcpPrompt: tool_use / tool_result 转成文字协议，不带 dsh_tool_call 标签', () => {

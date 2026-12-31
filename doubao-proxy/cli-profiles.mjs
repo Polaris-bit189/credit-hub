@@ -154,6 +154,38 @@ export async function listAcpAccounts(slotCount) {
   return out;
 }
 
+/**
+ * 管理页展示用的全部 CLI 账号槽状态（含未登录的 slot-1..N，便于 UI 展示扫码入口）。
+ * 默认系统 profile（default）已登录时排在最前；各 slot-1..N 无论是否登录都会列出。
+ */
+export async function listAdminCliAccounts(slotCount) {
+  const out = [];
+  const d = readDefaultProfile();
+  if (d.loggedIn) {
+    const b = await readDefaultBalance(d.cookie);
+    out.push({
+      key: 'default', loggedIn: true, userId: d.userId,
+      balance: b ? b.balance : null, cooldownUntil: cooldown.get('default') || null,
+    });
+  }
+  const rows = await Promise.all(Array.from({ length: slotCount }, (_, idx) => idx + 1).map(async (i) => {
+    const p = readProfile(i);
+    if (!p.loggedIn) {
+      return {
+        key: ckey(i), slot: i, loggedIn: false, userId: null,
+        balance: null, cooldownUntil: cooldown.get(ckey(i)) || null,
+      };
+    }
+    const b = await readProfileBalance(i);
+    return {
+      key: ckey(i), slot: i, loggedIn: true, userId: p.userId,
+      balance: b ? b.balance : null, cooldownUntil: cooldown.get(ckey(i)) || null,
+    };
+  }));
+  for (const r of rows) out.push(r);
+  return { defaultLoggedIn: !!d.loggedIn, accounts: out };
+}
+
 /** 按余额从高到低排序的已登录 profile（用于 ACP 调度）。没有余额的排最后。 */
 export async function profilesByBalance(slotCount) {
   const all = await listProfiles(slotCount);

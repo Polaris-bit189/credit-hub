@@ -202,10 +202,13 @@ export function decodeOpenAIChatRequest(payload) {
   return canonical;
 }
 
-export function openAIChatUsage(inputTokens, outputTokens) {
+export function openAIChatUsage(inputTokens, outputTokens, cachedTokens = 0) {
   const input = Math.max(0, Number(inputTokens) || 0);
   const output = Math.max(0, Number(outputTokens) || 0);
-  return { prompt_tokens: input, completion_tokens: output, total_tokens: input + output };
+  const cached = Math.max(0, Number(cachedTokens) || 0);
+  const usage = { prompt_tokens: input, completion_tokens: output, total_tokens: input + output };
+  if (cached > 0) usage.prompt_tokens_details = { cached_tokens: cached };
+  return usage;
 }
 
 export function openaiErrorBody({ message = 'error', type = 'invalid_request_error', code = null, param = null } = {}) {
@@ -227,6 +230,7 @@ export function createOpenAIChatSink(res, { request = {}, includeUsage = request
   const streaming = request.stream === true;
   let started = false;
   let inputTokens = 1;
+  let cachedTokens = 0;
   let toolIndex = 0;
   const emittedToolIds = new Set();
   const chunk = (choices, extra = {}) => ({ id, object: 'chat.completion.chunk', created, model, choices, ...extra });
@@ -250,6 +254,10 @@ export function createOpenAIChatSink(res, { request = {}, includeUsage = request
       const v = Number(n);
       if (Number.isFinite(v) && v > 0) inputTokens = v;
     },
+    setCachedTokens(n) {
+      const v = Number(n);
+      if (Number.isFinite(v) && v >= 0) cachedTokens = v;
+    },
     start() { ensureStarted(); },
     thinking(delta) {
       if (!streaming || !delta) return;
@@ -270,13 +278,14 @@ export function createOpenAIChatSink(res, { request = {}, includeUsage = request
     finish({ blocks = [], stopReason = 'end_turn', usage = {} } = {}) {
       const input = Math.max(0, Number(usage.inputTokens ?? inputTokens) || 0);
       const output = Math.max(0, Number(usage.outputTokens) || 0);
+      const cached = Math.max(0, Number(usage.cachedTokens ?? cachedTokens) || 0);
       const toolBlocks = Array.isArray(blocks) ? blocks.filter((b) => b && b.type === 'tool_use') : [];
       if (streaming) {
         ensureStarted();
         for (const b of toolBlocks) if (!emittedToolIds.has(b.id)) emitTool(b);
         const finish = toolBlocks.length > 0 || stopReason === 'tool_use' ? 'tool_calls' : (CHAT_FINISH_REASON[stopReason] || 'stop');
         writeData(chunk([{ index: 0, delta: {}, finish_reason: finish }]));
-        if (includeUsage) writeData(chunk([], { usage: openAIChatUsage(input, output) }));
+        if (includeUsage) writeData(chunk([], { usage: openAIChatUsage(input, output, cached) }));
         res.write('data: [DONE]\n\n');
         res.end();
         return;
@@ -288,7 +297,7 @@ export function createOpenAIChatSink(res, { request = {}, includeUsage = request
         message.tool_calls = toolBlocks.map((b) => ({ id: b.id, type: 'function', function: { name: b.name, arguments: JSON.stringify(b.input || {}) } }));
       }
       const finish = toolBlocks.length > 0 ? 'tool_calls' : (CHAT_FINISH_REASON[stopReason] || 'stop');
-      writeJson(res, 200, { id, object: 'chat.completion', created, model, choices: [{ index: 0, message, finish_reason: finish }], usage: openAIChatUsage(input, output) });
+      writeJson(res, 200, { id, object: 'chat.completion', created, model, choices: [{ index: 0, message, finish_reason: finish }], usage: openAIChatUsage(input, output, cached) });
     },
     error(status, { message = '', type = 'api_error', code = null, param = null } = {}) {
       const resolvedCode = code ?? (type === 'upstream_error' ? 'upstream_error' : type === 'api_error' ? 'internal_error' : null);

@@ -74,3 +74,25 @@ test('limits: 大请求滑窗预算按账号独立、窗口过期恢复', async 
   assert.equal(l3.ok, true);
   l1.release(); l2.release(); small.release(); other.release(); l3.release();
 });
+
+test('limits: release({ refundLarge: true }) 退回本地失败未发往上游的大请求配额', async () => {
+  let t = 200000;
+  const limiter = createSlotLimiter({
+    config: { perSlotConcurrency: 2, largeRequestBytes: 100, largeRequestBudget: 1, largeRequestWindowMs: 60000 },
+    now: () => t,
+  });
+  const l1 = await limiter.acquire('slot-1', { large: true });
+  assert.equal(l1.ok, true);
+  assert.equal(limiter.stats().large['slot-1'], 1);
+  // 退回配额后，同一时间窗口内仍可再次申请
+  l1.release({ refundLarge: true });
+  assert.equal(limiter.stats().large['slot-1'], undefined);
+  const l2 = await limiter.acquire('slot-1', { large: true });
+  assert.equal(l2.ok, true);
+  // 正常释放不退回，预算被占满
+  l2.release();
+  assert.deepEqual(await limiter.acquire('slot-1', { large: true }), { ok: false, reason: 'large_budget' });
+  // 重复 release({ refundLarge: true }) 无效
+  l2.release({ refundLarge: true });
+  assert.equal(limiter.stats().large['slot-1'], 1);
+});

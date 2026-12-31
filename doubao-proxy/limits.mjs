@@ -56,16 +56,30 @@ export function createSlotLimiter({ config, now = () => Date.now(), setTimer = s
   }
 
   function admitLarge(key) {
+    const ts = now();
     const list = largeWindows.get(key) || [];
-    list.push(now());
+    list.push(ts);
     largeWindows.set(key, list);
+    return ts;
   }
 
-  function makeRelease(key) {
+  function refundLarge(key, ts) {
+    if (ts === null || ts === undefined) return;
+    const list = largeWindows.get(key);
+    if (!list) return;
+    const idx = list.lastIndexOf(ts);
+    if (idx < 0) return;
+    list.splice(idx, 1);
+    if (!list.length) largeWindows.delete(key);
+  }
+
+  function makeRelease(key, largeTs = null, { trackActive = true } = {}) {
     let released = false;
-    return () => {
+    return ({ refundLarge: shouldRefund = false } = {}) => {
       if (released) return;
       released = true;
+      if (shouldRefund) refundLarge(key, largeTs);
+      if (!trackActive) return;
       const queue = queues.get(key);
       const next = queue?.shift();
       if (next) {
@@ -73,8 +87,8 @@ export function createSlotLimiter({ config, now = () => Date.now(), setTimer = s
         if (next.timer) clearTimer(next.timer);
         if (!next.settled) {
           next.settled = true;
-          if (next.large) admitLarge(key);
-          next.resolve({ ok: true, release: makeRelease(key) });
+          const nextLargeTs = next.large ? admitLarge(key) : null;
+          next.resolve({ ok: true, release: makeRelease(key, nextLargeTs) });
         }
         return;
       }
@@ -91,14 +105,14 @@ export function createSlotLimiter({ config, now = () => Date.now(), setTimer = s
   function acquire(key, { large = false } = {}) {
     if (large && largeBlocked(key)) return Promise.resolve({ ok: false, reason: 'large_budget' });
     if (cfg.perSlotConcurrency <= 0) {
-      if (large) admitLarge(key);
-      return Promise.resolve({ ok: true, release: () => {} });
+      const largeTs = large ? admitLarge(key) : null;
+      return Promise.resolve({ ok: true, release: makeRelease(key, largeTs, { trackActive: false }) });
     }
     const inUse = active.get(key) || 0;
     if (inUse < cfg.perSlotConcurrency) {
       active.set(key, inUse + 1);
-      if (large) admitLarge(key);
-      return Promise.resolve({ ok: true, release: makeRelease(key) });
+      const largeTs = large ? admitLarge(key) : null;
+      return Promise.resolve({ ok: true, release: makeRelease(key, largeTs) });
     }
     // 超出 brief 原码：queueTimeoutMs=0 表示不排队，立即返回 queue_timeout
     if (cfg.queueTimeoutMs <= 0) return Promise.resolve({ ok: false, reason: 'queue_timeout' });

@@ -26,6 +26,8 @@
  *   GET  /v1/models              模型列表（各 route 名）
  *   GET  /admin/status           当前链路状态、窗口、冷却
  *   GET  /admin/metrics          Provider 运行时计数（成功/失败/最近错误/延迟）
+ *   GET  /admin/usage            用量聚合（?days=7 / 0=全部）
+ *   GET  /admin/usage/recent     最近请求明细
  *   POST /admin/model            统一改模型或链路，见文件末尾注释
  *
  * 环境变量：

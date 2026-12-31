@@ -240,9 +240,10 @@ export function decodeResponsesRequest(payload, { previousMessages = [], decodeR
 export function responsesUsage(usage = {}) {
   const input = Math.max(0, Number(usage.inputTokens) || 0);
   const output = Math.max(0, Number(usage.outputTokens) || 0);
+  const cached = Math.max(0, Number(usage.cachedTokens) || 0);
   return {
     input_tokens: input,
-    input_tokens_details: { cached_tokens: 0 },
+    input_tokens_details: { cached_tokens: cached },
     output_tokens: output,
     output_tokens_details: { reasoning_tokens: 0 },
     total_tokens: input + output,
@@ -323,6 +324,7 @@ export function createResponsesSink(res, { request = {}, now = () => Date.now(),
   let started = false;
   let sequence = 0;
   let inputTokens = 1;
+  let cachedTokens = 0;
   let nextOutputIndex = 0;
   let open = null;
   const outputItems = [];
@@ -415,6 +417,10 @@ export function createResponsesSink(res, { request = {}, now = () => Date.now(),
       const v = Number(n);
       if (Number.isFinite(v) && v > 0) inputTokens = v;
     },
+    setCachedTokens(n) {
+      const v = Number(n);
+      if (Number.isFinite(v) && v >= 0) cachedTokens = v;
+    },
     start() { ensureStarted(); },
     thinking(delta) {
       if (!streaming || !delta) return;
@@ -439,7 +445,8 @@ export function createResponsesSink(res, { request = {}, now = () => Date.now(),
     finish({ blocks = [], stopReason = 'end_turn', usage = {} } = {}) {
       const input = Math.max(0, Number(usage.inputTokens ?? inputTokens) || 0);
       const output = Math.max(0, Number(usage.outputTokens) || 0);
-      const u = { inputTokens: input, outputTokens: output };
+      const cached = Math.max(0, Number(usage.cachedTokens ?? cachedTokens) || 0);
+      const u = { inputTokens: input, outputTokens: output, cachedTokens: cached };
       let response;
       if (streaming) {
         ensureStarted();

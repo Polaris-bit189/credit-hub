@@ -300,3 +300,35 @@ test('WorkBuddy：免密拿 cookie 调 /codebuddyFE/auth/*；移除按 index 删
   assert.ok(del.url.endsWith('/codebuddyFE/credentials/delete'));
   assert.deepEqual(JSON.parse(del.body), { index: 1 });
 });
+
+test('豆包 CLI：代理 /login/cli/start|status|cancel 与 /admin/accounts', async () => {
+  const calls = [];
+  const { add, state } = makeAdd({
+    fetchImpl: async (url) => {
+      calls.push(url);
+      if (url.endsWith('/admin/accounts')) return fakeResponse(200, { accounts: [{ key: 'slot-1', loggedIn: false }, { key: 'slot-2', loggedIn: true, userId: 'u2' }] });
+      if (url.endsWith('/admin/status')) return fakeResponse(200, { slots: [{ slot: 1, loggedIn: true }] });
+      if (url.includes('/login/cli/start?slot=1')) return fakeResponse(200, { ok: true, slot: 1, loggedIn: false, qrDataUrl: 'data:image/png;base64,AAA' });
+      if (url.includes('/login/cli/status?slot=1')) return fakeResponse(200, { ok: true, slot: 1, loggedIn: true, userId: 'u1', running: false });
+      if (url.includes('/login/cli/cancel?slot=1')) return fakeResponse(200, { ok: true, slot: 1 });
+      return fakeResponse(404, { error: 'not found' });
+    },
+  });
+  const ls = await add.list();
+  assert.equal(ls.doubaoCli.length, 2);
+  assert.equal(ls.doubaoCli[1].loggedIn, true);
+  assert.equal(ls.doubaoBase, 'http://127.0.0.1:8791');
+
+  const st = await add.doubaoCliStart({ slot: 1 });
+  assert.equal(st.ok, true);
+  assert.equal(st.qrDataUrl, 'data:image/png;base64,AAA');
+
+  const p = await add.doubaoCliStatus({ slot: 1 });
+  assert.equal(p.loggedIn, true);
+  assert.equal(p.userId, 'u1');
+  assert.equal(state.changes, 1);
+
+  const c = await add.doubaoCliCancel({ slot: 1 });
+  assert.equal(c.ok, true);
+  assert.ok(calls.some((u) => u.includes('/login/cli/cancel?slot=1')));
+});

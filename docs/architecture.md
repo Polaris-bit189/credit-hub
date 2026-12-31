@@ -453,6 +453,63 @@ pool.mjs 同理支持 `CREDIT_HUB_DATA`（默认源码目录）隔离 `logs/` �
   流式写入全被跳过、甚至不 `res.end()`。改为 `res.on('close', () => { if (!res.writableEnded) { clientGone = true; stopHeartbeat(); } })`。
 - 全量 `node --test tests/*.test.mjs` 262 项全绿；8791 已重启加载修复（重启后复测 SSE 顺序正常）。
 
+## 23. 用法用量监测（2026-12-31）
+
+- **`lib/usage.mjs`（新增）**：
+  - 账本：`<DATA_DIR>/usage/usage-YYYY-MM-DD.jsonl`（北京时间按天，`appendFileSync` 写入，失败静默不影响请求）；
+    默认保留 90 天（`config.usage.retentionDays` 可调，`0` 永不清理）。记录字段：`at iso route requestedModel provider model account stream ok status outcome
+    inputTokens outputTokens cacheReadTokens cacheWriteTokens totalTokens estimatedInputTokens usageMissing elapsedMs ttftMs errorKind error`。
+  - 口径：Anthropic `input_tokens` 不含缓存（total = input+output+cacheRead+cacheWrite）；OpenAI `prompt_tokens` 含缓存（total = prompt+completion）。
+  - `createResponseSniffer(contentType)`：透传时旁路嗅探（不改字节）。Anthropic SSE 取 `message_start.message.usage` 与 `message_delta.usage`；
+    非流式 JSON 最多缓存 4MB 后解析 `usage`；OpenAI 流式由 `relayOpenAIStream` 返回 `usage/ttftMs/outcome`。
+  - `createUsageStore({dataDir, now, retentionDays})`：`record` / `summary({days,since,until})` / `recent(过滤+limit/offset)` / `prune`。
+    `summary` 输出 `totals`（请求/成功/失败/成功率/输入输出缓存 Token/均耗时/均值首字/生成速度）、`byDay`、单日 `byHour`（24 小时）、
+    `byProvider / byModel / byAccount / byRoute`，并按文件 `day:size:mtime` 做缓存。
+- **写账本接线**：
+  - `lib/message-dispatch.mjs`：每次成功透传收尾写一行（Anthropic 透传经 `pipeUpstreamResponse` 的 `onChunk` 喂嗅探器 + `onFirstChunk` 算首字耗时；
+    OpenAI 流式/非流式直接取 usage）；`internal: true` 的自检探针不记。失败尝试不单独记，由 `handleMessages` 按整次请求收尾记一行。
+  - `lib/app.mjs` `handleMessages`：整次请求失败记一行——上下文超长 400（`outcome=too_long`）、全上游不可用 502（`outcome=failed`）、
+    客户端断开 499（`outcome=client_closed`）；内部探针不记。新增 `GET /admin/usage`、`GET /admin/usage/recent`（`/admin/*` 鉴权）。
+  - `lib/ui-data.mjs`：`/ui-data` 增 `usage.today`（今日 totals，供概览条显示「今日用量」）。
+  - `lib/upstream.mjs`：`pipeUpstreamResponse` 新增可选 `onChunk/onFirstChunk` 回调与返回值 `idleTimedOut`（向后兼容）。
+  - `lib/openai-adapter.mjs`：`relayOpenAIStream` 返回 `{usage, ttftMs, outcome, error}`（旧调用方忽略返回值即可）。
+- **UI（`web/app.js` + `web/styles.css`）**：侧栏「运行 → 用量」新增面板：范围切换（今日/近 7 日/近 30 日/全部）+ 刷新；
+  指标卡（请求数/成功率/Token 总量/缓存命中/平均耗时/首字耗时/生成速度）；Token 趋势柱状图（今日按小时，其余按天，输入/输出/缓存读堆叠）；
+  明细表可切按上游/模型/账号/路由；最近请求列表可按结果与上游过滤，展示时间、状态、上游/模型/元信息、Token、耗时/首字、失败原因。
+  打开用量页时即时拉取，停留期间每 15 秒刷新；不与 3 秒 `/ui-data` 轮询耦合。
+- **测试**：`tests/pool-usage.test.mjs`（6 项：字段口径、SSE 跨 chunk 嗅探、JSON 嗅探、store 聚合/过滤/清理、真实链路 e2e 覆盖
+  Anthropic 流式/非流式 + OpenAI 流式/非流式 + 502 失败 + 400 超长 + 401 不记账 + 重启后账本可读 + WorkBuddy 积分透传）。
+
+### 23.1 积分消耗按上游分开记录（2026-12-31）
+
+- **逐请求积分字段**：`lib/usage.mjs` 的 `anthropicUsageFields` / `openaiUsageFields` / SSE 嗅探器在 usage 块里识别
+  `credit` / `credits` / `points` / `point`，有则写入行字段 `credit`；`lib/message-dispatch.mjs` 补 `creditSource:'upstream'` 与
+  `creditUnit`（映射：workbuddy→`credits`，doubao/loomy/minimax→`积分`；provider 配 `creditUnit` 可覆盖）。
+- **聚合口径**：`summary` 只把积分放进 `byProvider`（含 `credits` / `creditRequests` / `creditUnit`）并额外给 `creditsByProvider`
+  `[{provider, unit, requests, creditRequests, credits}]`；`totals`、`byDay`、`byModel`、`byAccount`、`byRoute` **不输出积分合计**，
+  避免不同上游单位混算；上游未回传积分的 provider 显示 `creditRequests: 0`（前端显示「上游未回传逐请求积分」）。
+- **WorkBuddy 透传**：`workbuddy-api-proxy` 的 Anthropic 转换（`shared-translator.js` 非流式两处、`translator.js` `endMessage`、
+  `codebuddy.js` 流式收尾）把上游 `usage.credit` 写入 Anthropic `usage.credit`，池嗅探后即得到每次请求的真实 credits 消耗；
+  其它上游仅在响应本身回传积分字段时记录（豆包直连等不回传逐请求积分，UI 会如实标注）。
+- **UI**：用量页新增「积分消耗（按上游分开）」卡片区（每上游一张卡：单位、积分合计、有积分记录的请求数/总请求数，无数据标注）；
+  按上游明细表新增「积分消耗」列；最近请求行显示 `✧ 数量 单位`；顶部总览不汇总跨上游积分。
+- **日志持久化**：`usage/usage-YYYY-MM-DD.jsonl` 落盘（`DATA_DIR` 下，重启/重启服务后历史仍在；默认保留 90 天）；
+  `logs/pool-access.log` / `logs/pool-errors.log` 同样落盘但按大小轮转（不保全量历史），请求/响应正文不落盘。
+- **注意**：本次同时改了 `workbuddy-api-proxy` 子模块源码，**需要同时重启 pool(8799) 和 workbuddy-api-proxy(3088)**；
+  只重启 pool 时 WorkBuddy 积分仍显示「未回传」，但 Token 统计正常。
+
+### 23.2 豆包 / Loomy / MiniMax 积分余额快照估算（2026-12-31）
+
+- **背景**：这三家响应不保证回传逐请求积分字段；在不臆测 token→积分的前提下，用只读余额快照差值做估算，明确标注、独立展示。
+- **模块**：`lib/credit-balances.mjs`
+  - 采集：豆包 `GET {baseUrl}/admin/balances`（逐槽 `remaining`），Loomy `GET points-summary`（`permanent` / `daily`），MiniMax `POST get_membership_info`（`total_remaining_amount`）；全部可注入 `fetchImpl`，单家/单账号失败静默，只读不写上游。
+  - 差分：余额下降记 `consumed`（消耗估算），上升记 `added`（补充/签到，不算消耗）；Loomy 的 `daily` 跨北京自然日不比较（重置不算消耗），`permanent` 照常比较。首见记 `baseline`，未变化不写账本。
+  - 持久化：事件账本 `<DATA_DIR>/usage/credit-balance-YYYY-MM-DD.jsonl`（北京时间按天、默认随 `usage.retentionDays` 清理），上次快照存 `<DATA_DIR>/state/credit-balance-state.json`（重启续差）。
+  - 调度：`app.start()` 启动后约 3 秒首采，之后按 `config.usage.balancePollMs`（默认 180000，`0` 关闭）定时采集；采集失败不影响请求链路。
+  - 聚合与合并：`tracker.summary({sinceMs, untilMs})` 按上游分组输出 `{provider, unit, estimated:true, source:'balance_delta', credits, added, samples, observations, accounts, lastAt}`；`/admin/usage` 经 `applyCreditEstimates` 合入 `creditsByProvider` / `byProvider`：上游已有逐请求精确积分（如 WorkBuddy）时保留 `credits` / `source:'upstream'`，估算只挂在 `estimate` 字段；无上游积分有估算时 `credits` 用估算值并带 `estimated:true` / `estimatedSamples` / `estimatedObservations` / `estimatedAccounts`；`totals` 仍不输出跨上游积分合计。仅估算、无请求的上游也会单独出现在 `creditsByProvider`。
+- **UI**：积分卡片对估算值显示 `≈ 数量 单位` 与「余额快照估算 · N 次余额下降 · M 个账号」（仅 baseline 采样时显示「已采样 N 次，未观测到余额下降」，无样本/未回传仍显示「—」不显示成 0）；按上游明细表同步显示 `≈ … 估算`。估算不归因到单条最近请求。
+- **测试**：`tests/credit-balances.test.mjs`（6 项：差值口径与跨天重置、假 fetch 采集与失败静默、tracker 持久化/重启续差/单位分开、时间范围与清理、合并规则与 WorkBuddy 精确值不被覆盖、`/admin/usage` 端到端）。
+
 ## 22. 豆包通道 M1：凭证金库 / 用量 / 校验 / 限额 / 目录（2026-12-30）
 
 - `doubao-proxy/vault.mjs`：AES-256-GCM 信封 + `.doubao-vault.key`（0600）；`direct-auth.js` 的 `readAuthState` / `persistDeviceStateSync` / `persistAuthState` 统一走 vault，旧明文自动迁移，`checkin.mjs` 等调用方零改动。
