@@ -313,7 +313,8 @@ export async function openAcpSession(options = {}) {
     }
   })
   child.on('error', (error) => {
-    warn(`ACP 子进程启动失败：${error.message}`)
+    const cwdHint = cwd !== '' ? ` (cwd=${cwd})` : ''
+    warn(`ACP 子进程启动失败：${error.message}${cwdHint}`)
     warnStderr('ACP 子进程启动失败')
     cleanup()
   })

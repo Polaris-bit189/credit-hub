@@ -13,6 +13,8 @@ import {
   CORE_MCP_TOOLS,
   MAX_TOOL_DESCRIPTION_CHARS,
   TOOL_PREFIX,
+  resolveAcpWorkspace,
+  isTransientPermissionUnavailable,
 } from '../doubao-proxy/acp-runner.js';
 
 const tools = [
@@ -242,4 +244,39 @@ test('buildToolGuide: 核心工具写 MCP 注入说明，其余降级为文本�
   assert.ok(!buildToolGuide(all.slice(0, 2)).includes('此外还有'));
   // 空列表返回空串
   assert.equal(buildToolGuide([]), '');
+});
+
+test('resolveAcpWorkspace: 目录存在时原样返回，不存在或为空时回退到 fallback', () => {
+  const cwd = process.cwd();
+  assert.equal(resolveAcpWorkspace(cwd, '/fallback'), cwd);
+  assert.equal(resolveAcpWorkspace('D:/__definitely_not_exists_credit_hub_workspace__', cwd), cwd);
+  assert.equal(resolveAcpWorkspace('', cwd), cwd);
+  assert.equal(resolveAcpWorkspace(undefined, cwd), cwd);
+});
+
+test('toBridgeTools / buildToolGuide: 兼容 OpenCode 全小写工具名，并在全未命中核心名时兜底注入', () => {
+  const opencodeTools = [
+    { name: 'bash', description: 'run shell' },
+    { name: 'read', description: 'read file' },
+    { name: 'glob', description: 'find files' },
+    { name: 'list', description: 'list dir' },
+    { name: 'apply_patch', description: 'apply patch' },
+    { name: 'custom_plugin_tool', description: 'extra plugin' },
+  ];
+  const bridge = toBridgeTools(opencodeTools);
+  assert.deepEqual(bridge.map((t) => t.name), ['dsh_bash', 'dsh_read', 'dsh_glob', 'dsh_list', 'dsh_apply_patch']);
+  const guide = buildToolGuide(opencodeTools);
+  assert.match(guide, /原生注入了 5 个核心工具：dsh_bash、dsh_read、dsh_glob、dsh_list、dsh_apply_patch/);
+  assert.match(guide, /此外还有 1 个本机工具/);
+
+  // 全部是未知命名时，兜底注入前 16 个，不出现 0 工具
+  const customOnly = Array.from({ length: 20 }, (_, i) => ({ name: `my_tool_${i}`, description: 'custom' }));
+  assert.equal(toBridgeTools(customOnly).length, 16);
+});
+
+test('isTransientPermissionUnavailable: 识别豆包 CLI 冷启动权限模式未就绪错误', () => {
+  assert.equal(isTransientPermissionUnavailable(new Error('ACP -32602: 所选权限模式不可用。')), true);
+  assert.equal(isTransientPermissionUnavailable('The requested permission mode is unavailable.'), true);
+  assert.equal(isTransientPermissionUnavailable(new Error('ACP -32603: prompt too long')), false);
+  assert.equal(isTransientPermissionUnavailable(null), false);
 });

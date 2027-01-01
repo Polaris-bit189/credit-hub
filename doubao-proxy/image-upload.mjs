@@ -4,6 +4,8 @@
  * 纯 Node 内置模块；fetch/now/uuid 可注入，便于单测。Cookie 只发豆包 API，ImageX/存储域名只带短时 STS 签名。
  */
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import { isIP } from 'node:net';
 import { IMAGE_MIME_TYPES, MAX_IMAGE_BYTES, sniffImageMime } from './core/request.mjs';
 
 export { IMAGE_MIME_TYPES, MAX_IMAGE_BYTES };
@@ -113,7 +115,7 @@ export function validateImageBytes({ data, mimeType, filename, maxBytes = MAX_IM
   }
   if (buf.length === 0) throw new ImageUploadError('图片数据不能为空', { code: 'invalid_image_input', status: 400, stage: 'input' });
   if (buf.length > maxBytes) throw new ImageUploadError('图片超过大小上限', { code: 'image_too_large', status: 413, stage: 'input' });
-  const actual = sniffMime(buf);
+  const actual = sniffImageMime(buf);
   if (!actual || actual !== mt) {
     throw new ImageUploadError('不支持的图片数据：内容与声明的 media_type 不符', { code: 'invalid_image_input', status: 400, stage: 'input' });
   }
@@ -159,40 +161,144 @@ function readWithSignal(startRead, signal) {
   return Promise.race([read, aborted]).finally(() => { signal?.removeEventListener('abort', onAbort); });
 }
 
-/** 该主机是否属于本机 / 内网（SSRF 防护：服务端替客户端拉 URL 时禁止访问）。 */
-export function isPrivateHost(hostname) {
-  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
-  if (!h) return true;
-  if (h === 'localhost' || h.endsWith('.localhost') || h === 'localhost.localdomain') return true;
-  if (h === '0.0.0.0' || h === '::' || h === '::1') return true;
-  // IPv4（含点分十进制）
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (v4) {
-    const [a, b] = [Number(v4[1]), Number(v4[2])];
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;              // link-local
-    if (a === 172 && b >= 16 && b <= 31) return true;     // 172.16.0.0/12
-    if (a === 192 && b === 168) return true;              // 192.168.0.0/16
-    if (a === 100 && b >= 64 && b <= 127) return true;    // CGNAT 100.64.0.0/10
-    return false;
+const defaultFetch = (...args) => fetch(...args);
+
+function normalizeHostname(hostname) {
+  let h = String(hostname || '').toLowerCase();
+  if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
+  if (h.endsWith('.')) h = h.slice(0, -1);
+  return h;
+}
+
+function ipv4ToInt(ip) {
+  const parts = String(ip).split('.');
+  if (parts.length !== 4) return null;
+  let n = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const x = Number(part);
+    if (x > 255) return null;
+    n = n * 256 + x;
   }
-  // IPv6：ULA fc00::/7、link-local fe80::/10、映射的 IPv4 形式 ::ffff:127.0.0.1
-  if (h.includes(':')) {
-    if (/^f[cd]/.test(h) || /^fe[89ab]/.test(h)) return true;
-    const mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(h);
-    if (mapped) return isPrivateHost(mapped[1]);
-    return false;
+  return n >>> 0;
+}
+
+/** 私有/回环/链路本地/保留/多播 IPv4（n 为无符号 32 位整数） */
+function isBlockedIPv4Int(n) {
+  const a = (n >>> 24) & 255;
+  const b = (n >>> 16) & 255;
+  const c = (n >>> 8) & 255;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 88 && c === 99) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function ipv6ToBigInt(ip) {
+  let s = String(ip).toLowerCase();
+  const v4 = /(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s);
+  if (v4) {
+    const n = ipv4ToInt(v4[1]);
+    if (n === null) return null;
+    s = s.slice(0, -v4[1].length) + ((n >>> 16) & 0xffff).toString(16) + ':' + (n & 0xffff).toString(16);
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const parse = (part) => (part === '' ? [] : part.split(':'));
+  const left = parse(halves[0]);
+  const right = halves.length === 2 ? parse(halves[1]) : [];
+  for (const g of [...left, ...right]) if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+  let groups;
+  if (halves.length === 2) {
+    if (left.length + right.length > 7) return null;
+    groups = [...left, ...Array(8 - left.length - right.length).fill('0'), ...right];
+  } else {
+    if (left.length !== 8) return null;
+    groups = left;
+  }
+  let v = 0n;
+  for (const g of groups) v = (v << 16n) | BigInt(parseInt(g, 16));
+  return v;
+}
+
+/** IPv6 私有/回环/链路本地/保留/多播，以及内嵌 IPv4 的映射/NAT64/6to4 地址 */
+function isBlockedIPv6BigInt(v) {
+  if (v === 0n || v === 1n) return true; // :: 与 ::1
+  const prefix96 = v >> 32n;
+  const low32 = Number(v & 0xffffffffn);
+  if (prefix96 === 0n) return true; // ::/96 IPv4-compatible
+  if (prefix96 === 0xffffn) return isBlockedIPv4Int(low32); // ::ffff:0:0/96 IPv4-mapped
+  if (prefix96 === 0x64ff9b0000000000000000n) return isBlockedIPv4Int(low32); // 64:ff9b::/96 NAT64
+  const top64 = v >> 64n;
+  if (top64 === 0x0100000000000000n) return true; // 100::/64 discard-only
+  const top32 = Number(v >> 96n);
+  if (top32 === 0x20010db8) return true; // 2001:db8::/32 文档地址
+  if (top32 === 0x20010000) return true; // 2001::/32 Teredo
+  if ((top32 & 0xffff0000) === 0x20020000) return true; // 2002::/16 6to4
+  if ((v >> 121n) === 0x7en) return true; // fc00::/7 唯一本地地址
+  const top10 = Number(v >> 118n);
+  if (top10 === 0x3fa || top10 === 0x3fb) return true; // fe80::/10 链路本地、fec0::/10 站点本地
+  if ((v >> 120n) === 0xffn) return true; // ff00::/8 多播
+  return false;
+}
+
+function isBlockedIp(ip) {
+  const version = isIP(ip);
+  if (version === 4) {
+    const n = ipv4ToInt(ip);
+    return n === null ? true : isBlockedIPv4Int(n);
+  }
+  if (version === 6) {
+    const v = ipv6ToBigInt(ip);
+    return v === null ? true : isBlockedIPv6BigInt(v);
   }
   return false;
 }
 
-function assertPublicUrl(u, stage = 'input') {
-  if (isPrivateHost(u.hostname)) {
-    throw new ImageUploadError('不支持的图片 URL：不允许访问本机或内网地址', { code: 'invalid_image_input', status: 400, stage });
+function isBlockedHostname(host) {
+  if (!host) return true;
+  if (host === 'localhost' || host === 'localhost.localdomain') return true;
+  if (host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;
+  return isIP(host) !== 0 && isBlockedIp(host);
+}
+
+/** URL 图片只允许公网 http(s)：拒绝私有/回环/链路本地字面量与解析到这些地址的域名。 */
+async function assertPublicImageUrl(parsed, { lookupImpl, signal } = {}) {
+  const host = normalizeHostname(parsed.hostname);
+  if (!host || isBlockedHostname(host)) {
+    throw new ImageUploadError('图片 URL 指向不允许访问的地址', { code: 'invalid_image_input', status: 400, stage: 'input' });
+  }
+  if (isIP(host)) {
+    if (isBlockedIp(host)) throw new ImageUploadError('图片 URL 指向不允许访问的地址', { code: 'invalid_image_input', status: 400, stage: 'input' });
+    return;
+  }
+  if (!lookupImpl) return;
+  let list;
+  try {
+    list = await readWithSignal(() => lookupImpl(host, { all: true, verbatim: true }), signal);
+  } catch (e) {
+    if (isAbortError(e) || signal?.aborted) throw new ImageUploadError('图片下载超时', { code: 'image_timeout', status: 504, stage: 'download' });
+    throw new ImageUploadError('图片下载失败', { code: 'image_download_failed', status: 502, stage: 'download' });
+  }
+  if (!Array.isArray(list)) list = list ? [list] : [];
+  if (list.length === 0) throw new ImageUploadError('图片下载失败', { code: 'image_download_failed', status: 502, stage: 'download' });
+  for (const item of list) {
+    const addr = typeof item === 'string' ? item : item?.address;
+    if (!addr || isBlockedIp(String(addr))) {
+      throw new ImageUploadError('图片 URL 指向不允许访问的地址', { code: 'invalid_image_input', status: 400, stage: 'input' });
+    }
   }
 }
 
-export async function resolveImageSource(source, { fetchImpl = (...a) => fetch(...a), timeoutMs = 20000, maxBytes = MAX_IMAGE_BYTES, allowPrivateHost = false, maxRedirects = 5 } = {}) {
+export async function resolveImageSource(source, { fetchImpl = defaultFetch, timeoutMs = 20000, maxBytes = MAX_IMAGE_BYTES, lookupImpl } = {}) {
   if (!source || typeof source !== 'object') throw new ImageUploadError('不支持的图片 source', { code: 'invalid_image_input', status: 400, stage: 'input' });
   if (source.type === 'base64') {
     return validateImageBytes({ data: Buffer.from(String(source.data || ''), 'base64'), mimeType: String(source.media_type || '').toLowerCase(), maxBytes });
@@ -205,55 +311,59 @@ export async function resolveImageSource(source, { fetchImpl = (...a) => fetch(.
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new ImageUploadError('不支持的图片 URL 协议', { code: 'invalid_image_input', status: 400, stage: 'input' });
   }
-  // SSRF 防护：手动跟重定向，每一跳都重新校验主机（防止公网 URL 302 到内网）
-  if (!allowPrivateHost) assertPublicUrl(parsed);
+  const lookup = lookupImpl !== undefined
+    ? lookupImpl
+    : (fetchImpl === defaultFetch || fetchImpl === globalThis.fetch ? dns.lookup : null);
   const controller = new AbortController();
   const timer = setTimeout(() => { try { controller.abort(); } catch {} }, timeoutMs);
   try {
-    let res;
     let current = parsed;
-    try {
-      for (let hop = 0; ; hop++) {
-        res = await fetchImpl(current.toString(), { method: 'GET', redirect: 'manual', signal: controller.signal });
-        const st = Number(res?.status || 0);
-        if (st >= 300 && st < 400) {
-          const loc = res?.headers?.get?.('location') || '';
-          if (!loc) break;
-          if (hop >= maxRedirects) throw new ImageUploadError('图片下载重定向次数过多', { code: 'image_download_failed', status: 502, stage: 'download' });
-          let next;
-          try { next = new URL(loc, current); } catch { throw new ImageUploadError('不支持的图片 URL', { code: 'invalid_image_input', status: 400, stage: 'input' }); }
-          if (next.protocol !== 'http:' && next.protocol !== 'https:') {
-            throw new ImageUploadError('不支持的图片 URL 协议', { code: 'invalid_image_input', status: 400, stage: 'input' });
-          }
-          if (!allowPrivateHost) assertPublicUrl(next, 'download');
-          current = next;
-          continue;
-        }
-        break;
+    for (let redirects = 0; redirects <= 3; redirects++) {
+      // 逐跳校验协议/主机与 DNS 解析结果，自动重定向关闭，避免被 3xx 引到内网地址
+      await assertPublicImageUrl(current, { lookupImpl: lookup, signal: controller.signal });
+      let res;
+      try {
+        res = await fetchImpl(current.href, { method: 'GET', redirect: 'manual', signal: controller.signal });
+      } catch (e) {
+        if (isAbortError(e)) throw new ImageUploadError('图片下载超时', { code: 'image_timeout', status: 504, stage: 'download' });
+        throw new ImageUploadError('图片下载失败', { code: 'image_download_failed', status: 502, stage: 'download' });
       }
-    } catch (e) {
-      if (e instanceof ImageUploadError) throw e;
-      if (isAbortError(e)) throw new ImageUploadError('图片下载超时', { code: 'image_timeout', status: 504, stage: 'download' });
-      throw new ImageUploadError('图片下载失败', { code: 'image_download_failed', status: 502, stage: 'download' });
+      const status = Number(res?.status || 0);
+      if (status >= 300 && status < 400) {
+        let location = '';
+        try { location = String(res?.headers?.get?.('location') || ''); } catch {}
+        if (!location || redirects >= 3) throw new ImageUploadError(`图片下载失败（HTTP ${status} 重定向）`, { code: 'image_download_failed', status: 502, stage: 'download' });
+        let next;
+        try { next = new URL(location, current); } catch { throw new ImageUploadError('图片下载失败：重定向地址不合法', { code: 'image_download_failed', status: 502, stage: 'download' }); }
+        if (next.protocol !== 'http:' && next.protocol !== 'https:') {
+          throw new ImageUploadError('图片下载失败：重定向地址协议不受支持', { code: 'image_download_failed', status: 502, stage: 'download' });
+        }
+        try {
+          const cancel = res?.body?.cancel?.();
+          if (cancel && typeof cancel.catch === 'function') cancel.catch(() => {});
+        } catch {}
+        current = next;
+        continue;
+      }
+      if (!res?.ok) throw new ImageUploadError(`图片下载失败（HTTP ${status}）`, { code: 'image_download_failed', status: 502, stage: 'download' });
+      let buf;
+      try {
+        buf = Buffer.from(await readWithSignal(() => res.arrayBuffer(), controller.signal));
+      } catch (e) {
+        if (isAbortError(e) || controller.signal.aborted) throw new ImageUploadError('图片下载超时', { code: 'image_timeout', status: 504, stage: 'download' });
+        throw new ImageUploadError('图片下载失败', { code: 'image_download_failed', status: 502, stage: 'download' });
+      }
+      if (buf.length > maxBytes) throw new ImageUploadError('图片超过大小上限', { code: 'image_too_large', status: 413, stage: 'download' });
+      const ct = String(res.headers?.get?.('content-type') || '').split(';')[0].trim().toLowerCase();
+      const mime = IMAGE_MIME_TYPES.includes(ct) ? ct : sniffImageMime(buf);
+      return validateImageBytes({ data: buf, mimeType: mime, maxBytes });
     }
-    const status = Number(res?.status || 0);
-    if (!res?.ok) throw new ImageUploadError(`图片下载失败（HTTP ${status}）`, { code: 'image_download_failed', status: 502, stage: 'download' });
-    let buf;
-    try {
-      buf = Buffer.from(await readWithSignal(() => res.arrayBuffer(), controller.signal));
-    } catch (e) {
-      if (isAbortError(e) || controller.signal.aborted) throw new ImageUploadError('图片下载超时', { code: 'image_timeout', status: 504, stage: 'download' });
-      throw new ImageUploadError('图片下载失败', { code: 'image_download_failed', status: 502, stage: 'download' });
-    }
-    if (buf.length > maxBytes) throw new ImageUploadError('图片超过大小上限', { code: 'image_too_large', status: 413, stage: 'download' });
-    const ct = String(res.headers?.get?.('content-type') || '').split(';')[0].trim().toLowerCase();
-    const mime = IMAGE_MIME_TYPES.includes(ct) ? ct : sniffMime(buf);
-    return validateImageBytes({ data: buf, mimeType: mime, maxBytes });
+    throw new ImageUploadError('图片下载失败：重定向次数过多', { code: 'image_download_failed', status: 502, stage: 'download' });
   } finally { clearTimeout(timer); }
 }
 
 export function createImageUploader({
-  fetchImpl = (...a) => fetch(...a), baseUrl = 'https://www.doubao.com',
+  fetchImpl = defaultFetch, baseUrl = 'https://www.doubao.com',
   timeoutMs = IMAGE_UPLOAD_TIMEOUT_MS, maxBytes = MAX_IMAGE_BYTES,
   now = () => new Date(), uuid = () => crypto.randomUUID(),
 } = {}) {

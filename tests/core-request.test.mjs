@@ -97,3 +97,30 @@ test('core/request: Anthropic sink 非流式 JSON、错误体、streamErrorEvent
   assert.match(res3.text(), /event: error\ndata: \{.*"type":"invalid_request_error","message":"too long"/);
   assert.equal(res3.writableEnded, true);
 });
+
+test('core/request: 解析 output_config/reasoning_effort/thinking budget 的 effort', () => {
+  assert.equal(core.effortFromPayload({ output_config: { effort: 'Low' } }), 'low');
+  assert.equal(core.effortFromPayload({ reasoning_effort: 'max' }), 'max');
+  assert.equal(core.effortFromPayload({ reasoning: { effort: 'high' } }), 'high');
+  assert.equal(core.effortFromPayload({ thinking: { type: 'disabled' } }), 'low');
+  assert.equal(core.effortFromPayload({ thinking: { type: 'enabled', budget_tokens: 1024 } }), 'low');
+  assert.equal(core.effortFromPayload({ thinking: { type: 'enabled', budget_tokens: 16000 } }), 'high');
+  assert.equal(core.effortFromPayload({}), '');
+  const anth = core.decodeAnthropicRequest({ model: 'm1', messages: [], output_config: { effort: 'low' } });
+  assert.equal(core.canonicalEffort(anth), 'low');
+  const low = core.createCanonicalRequest({ protocol: core.PROTOCOLS.OPENAI_CHAT, model: 'm1', effort: 'low' });
+  assert.equal(core.canonicalEffort(low), 'low');
+  assert.equal(low.thinking.type, 'disabled');
+});
+
+test('core/request: Anthropic sink 输出 cache_read_input_tokens（Anthropic 语义 input_tokens 不含缓存）', () => {
+  const res = fakeRes();
+  const sink = core.createAnthropicSink(res, { request: { model: 'm1', stream: true } });
+  sink.setInputTokens(20);
+  sink.setCachedTokens(80);
+  sink.start();
+  sink.finish({ stopReason: 'end_turn', usage: { inputTokens: 20, cachedTokens: 80, outputTokens: 3 } });
+  const out = res.text();
+  assert.match(out, /event: message_start\ndata: \{.*"cache_read_input_tokens":80/);
+  assert.match(out, /event: message_delta\ndata: \{.*"input_tokens":20,"output_tokens":3,"cache_read_input_tokens":80/);
+});

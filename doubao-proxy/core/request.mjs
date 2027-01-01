@@ -191,9 +191,17 @@ export const HARNESS_FRAMING = '[运行环境]\n' +
   '当任务需要查看文件、执行命令或修改代码时，直接输出标签块调用工具，不要用文字描述打算；' +
   '禁止回答「我是豆包」「我看不到你的文件/电脑」「请把代码发给我」「贴一下截图」这类话——文件就在本机磁盘上，你有工具可以读。';
 
-export const TOOL_FORCE_FIRST_TURN = '[本轮要求]\n' +
-  '这是编码代理会话，不是网页聊天。你的第一个动作必须是输出至少一个 <dsh_tool_call> 标签块（例如 {"name":"Bash","arguments":{"command":"ls"}} 或 Read），' +
-  '用真实文件/命令输出回答问题；禁止只回文字、禁止要求用户提供代码或描述。发出标签块后立即结束本轮。';
+/**
+ * 带 tools 时的静态执行要求（放在工具段之前、消息段之前，保证每轮 prompt 前缀严格 append-only）。
+ * 文案同时适用于首轮与工具结果后续轮，不随轮次变化，避免破坏上游 prompt cache 前缀。
+ */
+export const TOOL_FORCE_FIRST_TURN = '[工具调用要求]\n' +
+  '这是编码代理会话，不是网页聊天。只要任务还没完成，就继续输出至少一个 <dsh_tool_call> 标签块来推进任务' +
+  '（例如 {"name":"Bash","arguments":{"command":"ls"}} 或 Read）；禁止只回文字、禁止要求用户提供代码或描述，' +
+  '也不要只做一次搜索或一次写入就停下来写总结或反问用户。工具结果返回后继续下一步，直到任务全部完成才输出最终答复。';
+
+/** 兼容旧导出名：与静态工具要求同一份文本，不再按轮次切换。 */
+export const TOOL_CONTINUE_TEXT = TOOL_FORCE_FIRST_TURN;
 
 /** 把 Anthropic messages 转成豆包直连接口需要的单一提示词 */
 /** 按字符预算裁剪 messages（从最旧丢起）：保留 system 与最近消息，返回新的 payload（不改原对象）。 */
@@ -217,13 +225,11 @@ export function trimForCharBudget(payload, maxChars) {
 export const TOOL_PROTOCOL_TEXT = '[工具调用协议]\n需要调用工具时在回复正文里输出标签块 <dsh_tool_call>{"name":"工具名","arguments":{...}}</dsh_tool_call>（一次可多个），客户端执行后返回「工具结果」。' +
   'name 必须严格来自清单；arguments 必须是符合该工具 parameters 的 JSON 对象；标签内只放 JSON，不要写代码围栏或额外说明；不需要调用工具时正常回答。';
 
-/** 工具段（清单 + 协议 + 可选的首轮强制段）；预算核算与最终拼装共用同一份文本。 */
-function doubaoToolSections(tools, { includeForce = true } = {}) {
+/** 工具段（清单 + 协议 + 静态执行要求）；预算核算与最终拼装共用同一份文本，不随轮次变化。 */
+function doubaoToolSections(tools) {
   if (!Array.isArray(tools) || tools.length === 0) return [];
   const toolList = tools.map((t) => ({ name: t.name, description: (t.description || '').slice(0, 2000), parameters: t.input_schema || { type: 'object', properties: {} } }));
-  const sections = [`[可用工具（JSON Schema）]\n${JSON.stringify(toolList)}`, TOOL_PROTOCOL_TEXT];
-  if (includeForce) sections.push(TOOL_FORCE_FIRST_TURN);
-  return sections;
+  return [`[可用工具（JSON Schema）]\n${JSON.stringify(toolList)}`, TOOL_PROTOCOL_TEXT, TOOL_FORCE_FIRST_TURN];
 }
 
 export function anthropicToDoubaoPrompt(payload, { maxChars = Infinity } = {}) {
@@ -233,18 +239,21 @@ export function anthropicToDoubaoPrompt(payload, { maxChars = Infinity } = {}) {
   if (Number.isFinite(maxChars)) {
     const sysRaw = systemTextOf(payload);
     let fixed = HARNESS_FRAMING.length + (sysRaw ? `[系统]\n${sysRaw}`.length : 0) + 200; // 200 ≈ 段间 \n\n 与零头
-    for (const s of doubaoToolSections(payload.tools, { includeForce: true })) fixed += s.length + 2;
+    for (const s of doubaoToolSections(payload.tools)) fixed += s.length + 2;
     const msgBudget = Math.max(4000, maxChars - fixed);
     // trimForCharBudget 内部会再扣 system 与 4000 预留：把这两项加回去，让它只按 msgBudget 裁消息
     payload = trimForCharBudget(payload, msgBudget + sysRaw.length + 4000);
   }
+  // 顺序固定：运行环境 → 系统 → 工具（静态）→ 消息（append-only 增长）。
+  // 这样每轮请求体都是上一轮的严格前缀延伸，上游才能命中 prompt cache。
   const parts = [];
   parts.push(HARNESS_FRAMING);
   if (payload.system) {
     if (typeof payload.system === 'string') parts.push('[系统]\n' + payload.system);
     else if (Array.isArray(payload.system)) parts.push('[系统]\n' + payload.system.map((b) => b.text || '').join('\n'));
   }
-  let sawToolUse = false;
+  const tools = payload.tools || [];
+  if (tools.length > 0) parts.push(...doubaoToolSections(tools));
   for (const msg of payload.messages || []) {
     const content = msg.content;
     if (typeof content === 'string') {
@@ -256,7 +265,7 @@ export function anthropicToDoubaoPrompt(payload, { maxChars = Infinity } = {}) {
       if (!block || typeof block !== 'object') continue;
       switch (block.type) {
         case 'text': parts.push(`[${msg.role === 'assistant' ? '助手' : '用户'}]\n${block.text || ''}`); break;
-        case 'tool_use': sawToolUse = true; parts.push(`[助手] <dsh_tool_call>${JSON.stringify({ name: block.name, arguments: block.input || {} })}</dsh_tool_call>`); break;
+        case 'tool_use': parts.push(`[助手] <dsh_tool_call>${JSON.stringify({ name: block.name, arguments: block.input || {} })}</dsh_tool_call>`); break;
         case 'tool_result': {
           let t = block.content;
           if (Array.isArray(t)) t = t.map((x) => x.text || '').join('\n');
@@ -269,8 +278,6 @@ export function anthropicToDoubaoPrompt(payload, { maxChars = Infinity } = {}) {
       }
     }
   }
-  const tools = payload.tools || [];
-  if (tools.length > 0) parts.push(...doubaoToolSections(tools, { includeForce: !sawToolUse }));
   return parts.join('\n\n');
 }
 
@@ -450,14 +457,42 @@ export function messagesHaveImages(messages) {
 export function createCanonicalRequest({ protocol = PROTOCOLS.ANTHROPIC, model = '', system = '', messages = [], tools = [], stream = false, maxTokens, effort, thinking, raw = null } = {}) {
   const req = { protocol, model, system, messages, tools, stream };
   if (maxTokens !== undefined) req.max_tokens = maxTokens;
-  if (effort && effort !== 'low') req.metadata = { effort };
-  req.thinking = thinking === undefined ? { type: effort && effort !== 'low' ? 'enabled' : 'disabled' } : thinking;
+  if (effort) req.metadata = { effort };
+  req.thinking = thinking === undefined ? { type: effort && effort !== 'low' && effort !== 'none' ? 'enabled' : 'disabled' } : thinking;
   if (raw) req.__raw = raw;
   return req;
 }
 
+/**
+ * 从客户端请求解析推理强度（兼容 Anthropic output_config.effort、OpenAI reasoning_effort /
+ * reasoning.effort、旧 metadata.effort，以及 thinking.budget_tokens 映射）。解析不到返回 ''。
+ */
+export function effortFromPayload(payload) {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  for (const raw of [p.metadata?.effort, p.output_config?.effort, p.reasoning_effort, p.reasoning?.effort]) {
+    if (typeof raw === 'string' && raw.trim()) return raw.trim().toLowerCase();
+  }
+  const t = p.thinking;
+  if (t && typeof t === 'object') {
+    if (t.type === 'disabled') return 'low';
+    const budget = Number(t.budget_tokens);
+    if (Number.isFinite(budget) && budget > 0) {
+      if (budget <= 2048) return 'low';
+      if (budget <= 8192) return 'medium';
+      return 'high';
+    }
+  }
+  return '';
+}
+
 export function decodeAnthropicRequest(payload) {
-  return { ...payload, protocol: PROTOCOLS.ANTHROPIC };
+  const effort = effortFromPayload(payload);
+  const out = { ...payload, protocol: PROTOCOLS.ANTHROPIC };
+  if (effort) {
+    const meta = payload?.metadata && typeof payload.metadata === 'object' ? payload.metadata : {};
+    out.metadata = { ...meta, effort };
+  }
+  return out;
 }
 
 export function canonicalEffort(req) {
@@ -500,13 +535,23 @@ export function createAnthropicSink(res, { request = {} } = {}) {
   let openType = null;
   let openIndex = -1;
   let inputTokens = 1;
+  let cachedTokens = 0;
+
+  const usageObject = (input, output, cached = 0) => {
+    const u = { input_tokens: input, output_tokens: output };
+    if (cached > 0) {
+      u.cache_read_input_tokens = cached;
+      u.cache_creation_input_tokens = 0;
+    }
+    return u;
+  };
 
   const ensureStarted = () => {
     if (started || !streaming) return;
     started = true;
     res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });
     try { res.socket?.setNoDelay?.(true); } catch {}
-    sseWrite(res, 'message_start', { type: 'message_start', message: { id, type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: inputTokens, output_tokens: 0 } } });
+    sseWrite(res, 'message_start', { type: 'message_start', message: { id, type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage: usageObject(inputTokens, 0, cachedTokens) } });
   };
   const closeOpen = () => {
     if (openType === null) return;
@@ -535,6 +580,10 @@ export function createAnthropicSink(res, { request = {} } = {}) {
       const v = Number(n);
       if (Number.isFinite(v) && v > 0) inputTokens = v;
     },
+    setCachedTokens(n) {
+      const v = Number(n);
+      if (Number.isFinite(v) && v >= 0) cachedTokens = v;
+    },
     start() { ensureStarted(); },
     thinking(delta) { pushDelta('thinking', delta); },
     text(delta) { pushDelta('text', delta); },
@@ -551,16 +600,17 @@ export function createAnthropicSink(res, { request = {} } = {}) {
     finish({ blocks = [], stopReason = 'end_turn', usage = {} } = {}) {
       const input = Number(usage.inputTokens) || inputTokens || 1;
       const output = Number(usage.outputTokens) || 0;
+      const cached = Number(usage.cachedTokens ?? cachedTokens) || 0;
       const stop = anthropicStopReason(stopReason);
       if (streaming) {
         ensureStarted();
         closeOpen();
-        sseWrite(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: stop, stop_sequence: null }, usage: { input_tokens: input, output_tokens: output } });
+        sseWrite(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: stop, stop_sequence: null }, usage: usageObject(input, output, cached) });
         sseWrite(res, 'message_stop', { type: 'message_stop' });
         res.end();
         return;
       }
-      writeJson(res, 200, { id, type: 'message', role: 'assistant', model, content: blocks, stop_reason: stop, stop_sequence: null, usage: { input_tokens: input, output_tokens: output } });
+      writeJson(res, 200, { id, type: 'message', role: 'assistant', model, content: blocks, stop_reason: stop, stop_sequence: null, usage: usageObject(input, output, cached) });
     },
     error(status, { message = '', type = 'api_error', code, param } = {}) {
       const error = { type, message };

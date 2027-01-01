@@ -30,7 +30,7 @@ before(async () => {
   fs.writeFileSync(cfgPath, JSON.stringify({ listen: `127.0.0.1:${PORT}`, apiKey: 'doubao-local-key', slots: 3 }), 'utf8');
   proc = spawn(process.execPath, [SERVER], {
     // 数据目录指向临时目录：不读真实登录态、不碰生产 cli-profiles（测试必须自洽、不依赖网络）
-    env: { ...process.env, DOUBAO_PROXY_CONFIG: cfgPath, DOUBAO_PROXY_DATA: tmpDir },
+    env: { ...process.env, DOUBAO_PROXY_CONFIG: cfgPath, DOUBAO_PROXY_DATA: tmpDir, DOUBAO_ACP_ENABLED: '0' },
     stdio: 'ignore', windowsHide: true,
   });
   await waitHealth(`http://127.0.0.1:${PORT}/health`);
@@ -429,4 +429,29 @@ test('GET /admin/quota 非法 slot 参数（0/abc/空串）→ 400 invalid slot�
   const jOk = await ok.json();
   assert.equal(jOk.slots.length, 1);
   assert.equal(jOk.slots[0].slot, 2);
+});
+
+test('带 tools 且未启用 ACP 时默认 fail-close 返回 503 acp_required', async () => {
+  const tools = [{ name: 'Read', description: 'read file', input_schema: { type: 'object', properties: {} } }];
+  const r1 = await fetch(`http://127.0.0.1:${PORT}/v1/messages`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'doubao-local-key' },
+    body: JSON.stringify({ model: 'person-deepseek-v4-1-flash-261017', messages: [{ role: 'user', content: 'hi' }], tools }),
+  });
+  assert.equal(r1.status, 503);
+  const j1 = await r1.json();
+  assert.equal(j1.error.code, 'acp_required');
+  assert.match(j1.error.message, /allowDirectToolFallback/);
+
+  const r2 = await fetch(`http://127.0.0.1:${PORT}/v1/chat/completions`, {
+    method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer doubao-local-key' },
+    body: JSON.stringify({
+      model: 'person-deepseek-v4-1-flash-261017',
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [{ type: 'function', function: { name: 'Read', description: 'read', parameters: { type: 'object', properties: {} } } }],
+    }),
+  });
+  assert.equal(r2.status, 503);
+  const j2 = await r2.json();
+  assert.equal(j2.error.code, 'acp_required');
+  assert.match(j2.error.message, /doubao CLI/);
 });

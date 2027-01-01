@@ -90,8 +90,15 @@ test('buildCompletionPayload: agent_mode=2、model_item_key、reasoning_effort',
   assert.equal(p.option.model_config.reasoning_effort, 5);
   assert.equal(p.option.aggregate_params.reasoning_effort, '5');
   assert.equal(p.messages[0].content_block[0].content.text_block.text, 'hi');
+  assert.equal(p.messages[0].ext.model_item_key, 'm1');
+  assert.equal(p.messages[0].ext.reasoning_effort, '5');
+  assert.equal(p.messages[0].ext.mode_id, '0');
+  assert.equal(p.messages[0].ext.agent_mode, '2');
+  assert.equal(p.messages[0].ext.sub_conv_firstmet_type, '1');
+  assert.ok(p.messages[0].ext.conversation_init_ext);
   assert.equal(p.ext.agent_mode, '2');
   assert.equal(p.ext.is_acp, 'false');
+  assert.equal(p.ext.model_item_key, undefined);
 });
 
 test('parseActionBarModels: menu_conf_v2 结构', () => {
@@ -214,4 +221,86 @@ test('parseActionBarModels: 并入 Chat 模式（agent_mode=2）Fast/Expert 模�
   assert.equal(chat[1].id, '3');
   assert.deepEqual(chat[1].efforts, ['low', 'medium', 'high']);
   assert.equal(chat[1].defaultEffort, 'medium');
+});
+
+test('buildCompletionPayload: Work 模型按 agentMode=1 + conversation_mode=2(office) 发送', () => {
+  const workModel = {
+    id: 'person-deepseek-v4-1-flash-261017',
+    itemId: '10001',
+    modelItemKey: 'person-deepseek-v4-1-flash-261017',
+    modelExtraParams: { memory_profile: '300k_230', total_window_size: '300000' },
+    modeId: '3',
+    agentMode: 1,
+  };
+  const p = buildCompletionPayload({
+    text: 'hello',
+    model: workModel,
+    effort: 'high',
+    device: { deviceId: '123' },
+    now: 1700000000000,
+    uuid: () => '00000000-0000-0000-0000-000000000000',
+    workspace: 'D:/w',
+  });
+  assert.equal(p.option.agent_mode, 1);
+  assert.equal(p.option.conversation_mode, 2);
+  assert.equal(p.option.model_config.memory_profile_key, '300k_230');
+  assert.equal(p.option.conversation_init_ext.selection_mode, 'model');
+  assert.equal(p.option.aggregate_params.agent_mode, '1');
+  assert.equal(p.option.aggregate_params.conversation_mode, '2');
+  assert.equal(p.messages[0].ext.agent_mode, '1');
+  assert.equal(p.messages[0].ext.conversation_mode, 'office');
+  assert.equal(p.messages[0].ext.selection_mode, 'model');
+  assert.equal(p.messages[0].ext.memory_profile_key, '300k_230');
+  assert.equal(p.ext.agent_mode, '1');
+  assert.equal(p.ext.conversation_mode, undefined);
+  assert.equal(p.ext.selection_mode, undefined);
+  assert.equal(p.ext.memory_profile_key, undefined);
+
+  // 续轮不再带 option.conversation_mode
+  const cont = buildCompletionPayload({
+    text: 'next',
+    model: workModel,
+    effort: 'high',
+    device: { deviceId: '123' },
+    now: 1700000001000,
+    uuid: () => '11111111-1111-1111-1111-111111111111',
+    workspace: 'D:/w',
+    localConversationId: 'cli-aaaaaaaaaaaaaaaa',
+    conversation: { conversationId: '999', sectionId: '888', lastMessageIndex: 2 },
+  });
+  assert.equal(cont.option.agent_mode, 1);
+  assert.equal(cont.option.conversation_mode, undefined);
+  assert.equal(cont.option.aggregate_params.conversation_mode, '');
+});
+
+test('createStreamParser: Work 模式多次 10040 is_finish=false 更新后以 is_finish=true 退出思考', () => {
+  const texts = [], thoughts = [];
+  const p = createStreamParser({ onText: (d) => texts.push(d), onThought: (d) => thoughts.push(d) });
+  p.handleData(JSON.stringify({ content_block: [{ block_type: 10040, is_finish: false }] }));
+  p.handleData(JSON.stringify({ content_block: [{ block_type: 10000, content: { text_block: { text: '想1' } } }] }));
+  p.handleData(JSON.stringify({ content_block: [{ block_type: 10040, is_finish: false }] }));
+  p.handleData(JSON.stringify({ content_block: [{ block_type: 10000, content: { text_block: { text: '想2' } } }] }));
+  p.handleData(JSON.stringify({ content_block: [{ block_type: 10040, is_finish: true }] }));
+  p.handleData(JSON.stringify({ content_block: [{ block_type: 10000, content: { text_block: { text: '正文' } } }] }));
+  assert.deepEqual(thoughts, ['想1', '想2']);
+  assert.deepEqual(texts, ['正文']);
+});
+
+test('buildCompletionPayload: 传入 runtimeDevice 时 agent_task_param 绑定真实桌面设备', () => {
+  const p = buildCompletionPayload({
+    text: 'hi',
+    model: { id: 'person-deepseek-v4-1-flash-261017', itemId: '10001', modeId: '3', agentMode: 1 },
+    effort: 'high',
+    device: { deviceId: '7250818463785516' },
+    runtimeDevice: { deviceId: '4456749670361435', appId: '582478', deviceName: 'F15H' },
+    now: 1700000000000,
+    uuid: () => '00000000-0000-0000-0000-000000000000',
+    workspace: 'D:/w',
+  });
+  assert.equal(p.option.general_task_param.agent_task_param.local_device_id, '4456749670361435');
+  assert.equal(p.option.general_task_param.agent_task_param.local_app_id, '582478');
+  assert.equal(p.option.general_task_param.agent_task_param.device_name, 'F15H');
+  const initTask = JSON.parse(p.option.conversation_init_ext.agent_task_param);
+  assert.equal(initTask.local_device_id, '4456749670361435');
+  assert.equal(initTask.local_app_id, '582478');
 });

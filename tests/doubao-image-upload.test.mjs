@@ -4,8 +4,9 @@ import crypto from 'node:crypto';
 import {
   crc32Hex, allowedUploadHost, imagexQuery, signImagexRequest, attachmentOf, buildAttachmentBlock,
   parseImageDataUrl, resolveImageSource, createImageUploader, ImageUploadError,
-  MAX_IMAGE_BYTES, IMAGE_UPLOAD_PATHS, isPrivateHost,
+  MAX_IMAGE_BYTES, IMAGE_UPLOAD_PATHS, IMAGE_MIME_TYPES,
 } from '../doubao-proxy/image-upload.mjs';
+import { IMAGE_MIME_TYPES as REQUEST_IMAGE_MIME_TYPES, MAX_IMAGE_BYTES as REQUEST_MAX_IMAGE_BYTES } from '../doubao-proxy/core/request.mjs';
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
 
@@ -282,30 +283,74 @@ test('image-upload: createImageUploader 响应体挂起受 timeoutMs 约束，�
   });
 });
 
-test('image-upload: resolveImageSource SSRF 防护（本机/内网/重定向到内网都拒绝）', async () => {
-  // isPrivateHost 判定
-  for (const h of ['localhost', '127.0.0.1', '10.0.0.1', '192.168.1.1', '172.16.0.1', '169.254.169.254', '::1', '[::1]', '::ffff:127.0.0.1', 'fc00::1', 'fe80::1', '0.0.0.0']) {
-    assert.equal(isPrivateHost(h), true, `${h} 应判为内网`);
+
+test('image-upload: 图片类型/大小常量与嗅探由 core/request.mjs 单一提供', () => {
+  assert.equal(MAX_IMAGE_BYTES, REQUEST_MAX_IMAGE_BYTES);
+  assert.equal(IMAGE_MIME_TYPES, REQUEST_IMAGE_MIME_TYPES);
+  assert.equal(Object.isFrozen(IMAGE_MIME_TYPES), true);
+  assert.deepEqual([...IMAGE_MIME_TYPES], ['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+});
+
+test('image-upload: URL 图片拒绝私网/回环/链路本地地址、DNS 解析到私网及跳转到内网的重定向', async () => {
+  const blocked = [
+    'http://127.0.0.1/a.png',
+    'http://localhost/a.png',
+    'http://2130706433/a.png',
+    'http://0x7f000001/a.png',
+    'http://0177.0.0.1/a.png',
+    'http://10.0.0.8/a.png',
+    'http://172.16.0.1/a.png',
+    'http://192.168.1.1/a.png',
+    'http://169.254.169.254/latest/meta-data',
+    'http://[::1]/a.png',
+    'http://[::ffff:127.0.0.1]/a.png',
+    'http://[::ffff:10.0.0.1]/a.png',
+    'http://[fc00::1]/a.png',
+    'http://[fe80::1]/a.png',
+    'http://[2001:db8::1]/a.png',
+  ];
+  for (const url of blocked) {
+    let called = false;
+    await expectError(() => resolveImageSource({ type: 'url', url }, {
+      fetchImpl: async () => { called = true; return bytesResponse(200, PNG); },
+    }), 'invalid_image_input');
+    assert.equal(called, false, `${url} must not be fetched`);
   }
-  for (const h of ['example.com', '8.8.8.8', '1.1.1.1', '104.18.0.1']) {
-    assert.equal(isPrivateHost(h), false, `${h} 应判为公网`);
-  }
-  // 内网 URL 直接拒绝，且不发起 fetch
-  let fetched = false;
-  await assert.rejects(
-    resolveImageSource({ type: 'url', url: 'http://127.0.0.1/a.png' }, { fetchImpl: async () => { fetched = true; return bytesResponse(200, PNG); } }),
-    (e) => e.code === 'invalid_image_input',
-  );
-  assert.equal(fetched, false, '内网 URL 不应发起下载请求');
-  // 公网 URL 302 到内网 → 拒绝（手动跟重定向逐跳校验）
-  await assert.rejects(
-    resolveImageSource({ type: 'url', url: 'https://example.com/a.png' }, {
-      fetchImpl: async () => ({
+
+  let called = false;
+  await expectError(() => resolveImageSource({ type: 'url', url: 'https://evil.example/a.png' }, {
+    fetchImpl: async () => { called = true; return bytesResponse(200, PNG); },
+    lookupImpl: async () => [{ address: '10.1.2.3', family: 4 }],
+  }), 'invalid_image_input');
+  assert.equal(called, false, 'DNS resolving to private address must not be fetched');
+
+  let calls = 0;
+  await expectError(() => resolveImageSource({ type: 'url', url: 'https://example.com/redirect.png' }, {
+    fetchImpl: async () => {
+      calls += 1;
+      return {
         ok: false, status: 302,
-        headers: { get: (k) => (String(k).toLowerCase() === 'location' ? 'http://169.254.169.254/latest/meta-data' : null) },
-        text: async () => '', arrayBuffer: async () => Buffer.alloc(0),
-      }),
-    }),
-    (e) => e.code === 'invalid_image_input',
-  );
+        headers: { get: (k) => (String(k).toLowerCase() === 'location' ? 'http://127.0.0.1/secret.png' : null) },
+        arrayBuffer: async () => PNG,
+      };
+    },
+  }), 'invalid_image_input');
+  assert.equal(calls, 1, 'redirect target is rejected before fetching');
+
+  const urls = [];
+  const result = await resolveImageSource({ type: 'url', url: 'https://example.com/start.png' }, {
+    fetchImpl: async (url) => {
+      urls.push(String(url));
+      if (urls.length === 1) {
+        return {
+          ok: false, status: 302,
+          headers: { get: (k) => (String(k).toLowerCase() === 'location' ? '/final.png' : null) },
+          arrayBuffer: async () => PNG,
+        };
+      }
+      return bytesResponse(200, PNG);
+    },
+  });
+  assert.equal(result.mimeType, 'image/png');
+  assert.deepEqual(urls, ['https://example.com/start.png', 'https://example.com/final.png']);
 });

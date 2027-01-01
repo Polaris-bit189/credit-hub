@@ -172,17 +172,19 @@ export async function fetchQuotaView({ cookie, baseUrl = 'https://www.doubao.com
 }
 
 export function createCheckinService({ execImpl = execFile, scriptPath, cwd, timeoutMs = CHECKIN_TIMEOUT_MS, now = () => Date.now() } = {}) {
-  // 按 dryRun 分键：试运行与真实签到是两回事，不能互相复用 in-flight
+  // 真实签到与 dry-run 互不复用：并发混用会拿错结果（干跑拿到真实签到结果，或反之）
   const inFlight = new Map();
   function runCheckin({ dryRun = false } = {}) {
-    const key = dryRun ? 'dry' : 'real';
+    const key = dryRun === true ? 'dryRun' : 'real';
     if (inFlight.has(key)) return inFlight.get(key);
-    const p = new Promise((resolve) => {
+    const promise = new Promise((resolve) => {
       let settled = false;
       const done = (result) => { if (settled) return; settled = true; resolve(result); };
       const args = [scriptPath, ...(dryRun ? ['--dry-run'] : [])];
+      // 把父进程的总超时预算传给 checkin.mjs，让子脚本按槽数缩放单槽超时，避免最后被整进程杀掉
+      const env = { ...process.env, DOUBAO_CHECKIN_TIMEOUT_MS: String(timeoutMs) };
       try {
-        execImpl(process.execPath, args, { cwd, timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+        execImpl(process.execPath, args, { cwd, timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024, env }, (err, stdout, stderr) => {
           if (err) {
             if (err.killed === true || err.code === 'ETIMEDOUT' || err.signal === 'SIGTERM') {
               return done({ ok: false, slots: [], code: 'checkin_timeout', error: `签到执行超时（${Math.round(timeoutMs / 1000)}s）`, timedOut: true });
@@ -200,9 +202,9 @@ export function createCheckinService({ execImpl = execFile, scriptPath, cwd, tim
           return done({ ok: parsed.slots.length > 0 && parsed.slots.every((s) => s && s.ok === true), at, slots: parsed.slots });
         });
       } catch (e) { done({ ok: false, slots: [], code: 'checkin_failed', error: String(e?.message || e).slice(0, 200) }); }
-    }).finally(() => { inFlight.delete(key); });
-    inFlight.set(key, p);
-    return p;
+    }).finally(() => { if (inFlight.get(key) === promise) inFlight.delete(key); });
+    inFlight.set(key, promise);
+    return promise;
   }
   return { runCheckin };
 }

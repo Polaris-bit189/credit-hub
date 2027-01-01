@@ -2,7 +2,8 @@
   "listen": "127.0.0.1:8791",
   "apiKey": "doubao-local-key",
   "slots": 3,
-  "chatTools": "expert",
+  "chatTools": "",
+  "allowDirectToolFallback": false,
   "chatTimeoutMs": 300000,
   "limits": {
     "perSlotConcurrency": 2,

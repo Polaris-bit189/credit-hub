@@ -120,4 +120,5 @@ test('openai-chat: 非流式 JSON（usage/tool_calls/reasoning_content）与错�
   assert.deepEqual(JSON.parse(res2.text()), { error: { message: 'up', type: 'server_error', param: null, code: 'upstream_error' } });
   assert.deepEqual(openaiErrorBody({ message: 'bad key', type: 'authentication_error', code: 'invalid_api_key' }).error.type, 'invalid_request_error');
   assert.deepEqual(openAIChatUsage(2, 3), { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 });
+  assert.deepEqual(openAIChatUsage(100, 3, 80), { prompt_tokens: 100, completion_tokens: 3, total_tokens: 103, prompt_tokens_details: { cached_tokens: 80 } });
 });

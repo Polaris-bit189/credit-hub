@@ -427,11 +427,17 @@ export function parseActionBarModels(payload) {
   return models
 }
 
-/** 直连模式固定使用 Chat 模式（agent_mode=2）。Work/Task 模式（agent_mode=1）会启用豆包服务端的
- *  云沙箱/内置 Bash/云盘文件工具并自行跑完整工具循环，模型不会按 DSH 的文本标签协议调用本地工具，
- *  还会误以为运行在豆包 Linux 沙箱中、看不到用户本机项目；Chat 模式下模型只做纯对话，
- *  由适配器通过 `<dsh_tool_call>` 标签把工具调用交给 DSH 在本地执行。 */
+/** 直连模式缺省回退的 agent_mode（模型条目未携带 agentMode 时使用 Chat 模式 2）。
+ *  带 agentMode 的模型条目（Work=1 / Chat=2）必须按模型自身所属模式发送，否则服务端会把
+ *  Work 模式的第三方模型（DeepSeek/Kimi/GLM 等）静默回落到免费的豆包 Seed 模型。 */
 export const DIRECT_AGENT_MODE = '2'
+
+/** 按 agent_mode 映射到官方 SDK 的 conversation_mode（message.ext 字符串 & option 枚举数字）。 */
+function conversationModeForAgentMode(agentMode) {
+  if (agentMode === '1') return { name: 'office', num: 2 }
+  if (agentMode === '2') return { name: 'chat', num: 1 }
+  return { name: '', num: undefined }
+}
 
 /**
  * 构造与官方豆包 CLI 2.42.1 `w6` 同形的 /chat/completion 请求体。
@@ -453,17 +459,21 @@ export const DIRECT_AGENT_MODE = '2'
  * @param {number} [input.sandboxAuthType] - CLI permission → sandbox_auth_type（默认 0 ask_always）。
  * @param {string} [input.localConversationId] - 指定本地会话 id（首轮传固定值以便后续续轮引回）。
  * @param {{ conversationId: string, sectionId?: string, lastMessageIndex?: number }} [input.conversation] - 续轮的服务端会话。
- * @param {Array<object>} [input.attachments] - 直连 Chat 的上游附件块（block_type:10052 attachment_block）；带图片时由 image-upload.mjs 上传后传入。
+ * @param {Array<object>} [input.attachments] - 已上传图片附件（attachmentOf 产物）；非空时写入 block_type:10052 附件块（由 image-upload.mjs 上传后传入）。
  */
-export function buildCompletionPayload({ text, model, effort, device = {}, now = Date.now(), uuid = randomUUID, workspace = '', sandboxAuthType = 0, localConversationId: localConversationIdIn = '', conversation = undefined, attachments = [] } = {}) {
+export function buildCompletionPayload({ text, model, effort, device = {}, runtimeDevice = undefined, now = Date.now(), uuid = randomUUID, workspace = '', sandboxAuthType = 0, localConversationId: localConversationIdIn = '', conversation = undefined, attachments = [] } = {}) {
   const item = model ?? {}
   const itemId = item.itemId !== undefined && item.itemId !== null && String(item.itemId) !== '' ? String(item.itemId) : ''
   const modelItemKey = item.modelItemKey !== undefined && item.modelItemKey !== null && String(item.modelItemKey) !== ''
     ? String(item.modelItemKey)
     : (item.id !== undefined && item.id !== null && String(item.id) !== '' ? String(item.id) : '')
   const extraParams = item.modelExtraParams !== null && typeof item.modelExtraParams === 'object' ? item.modelExtraParams : {}
+  const memoryProfileKey = typeof extraParams.memory_profile === 'string' ? extraParams.memory_profile.trim() : ''
+  const selectionMode = modelItemKey !== '' && modelItemKey !== '9' ? 'model' : ''
   const modeId = item.modeId !== undefined && item.modeId !== null ? String(item.modeId) : ''
-  const agentMode = DIRECT_AGENT_MODE
+  const rawAgentMode = item.agentMode !== undefined && item.agentMode !== null ? String(item.agentMode).trim() : ''
+  const agentMode = rawAgentMode !== '' ? rawAgentMode : DIRECT_AGENT_MODE
+  const convMode = conversationModeForAgentMode(agentMode)
   const effortNum = effortToNumber(effort)
   const deepThink = itemId !== '' && Number(itemId) > 0 ? String(Number(itemId)) : '4'
   const deviceId = String(device?.deviceId ?? '')
@@ -480,12 +490,16 @@ export function buildCompletionPayload({ text, model, effort, device = {}, now =
   const localMessageId = uuid()
   const blockId = uuid()
 
+  const taskDeviceId = runtimeDevice?.deviceId ? String(runtimeDevice.deviceId) : deviceId
+  const taskAppId = runtimeDevice?.appId ? String(runtimeDevice.appId) : DIRECT_CHAT_AID
+  const taskDeviceName = typeof runtimeDevice?.deviceName === 'string' ? runtimeDevice.deviceName : ''
   const taskParam = {
     runtime_type: 2,
+    ...(taskDeviceName !== '' ? { device_name: taskDeviceName } : {}),
     workspace: workspaceDir,
     sandbox_auth_type: permission,
-    local_device_id: deviceId,
-    local_app_id: DIRECT_CHAT_AID,
+    local_device_id: taskDeviceId,
+    local_app_id: taskAppId,
   }
   const taskInputJson = JSON.stringify({ schema_version: 1, agents_md: { state: 2, files: [] } })
   const generalTaskParam = {
@@ -515,27 +529,32 @@ export function buildCompletionPayload({ text, model, effort, device = {}, now =
   if (modelItemKey !== '') conversationInitExt.model_item_key = modelItemKey
   if (effortNum !== undefined) conversationInitExt.reasoning_effort = String(effortNum)
   if (modeId !== '') conversationInitExt.mode_id = modeId
+  if (selectionMode !== '') conversationInitExt.selection_mode = selectionMode
 
   const messageExt = {
     is_acp: 'false',
     use_deep_think: deepThink,
     agent_mode: agentMode,
+    ...(convMode.name !== '' ? { conversation_mode: convMode.name } : {}),
     ...(modeId !== '' ? { mode_id: modeId } : {}),
+    ...(selectionMode !== '' ? { selection_mode: selectionMode } : {}),
     ...(modelItemKey !== '' ? { model_item_key: modelItemKey, model_extra_params: JSON.stringify(extraParams) } : {}),
+    ...(memoryProfileKey !== '' ? { memory_profile_key: memoryProfileKey } : {}),
     ...(effortNum !== undefined ? { reasoning_effort: String(effortNum) } : {}),
     general_task_param: generalTaskParamJson,
     // 续轮（§5.2）不再生成 sub_conv_firstmet_type / conversation_init_ext
     ...(isContinuation ? {} : { sub_conv_firstmet_type: '1', conversation_init_ext: JSON.stringify(conversationInitExt) }),
   }
-  // 顶层 ext = 消息 ext 过滤掉模型相关键（与 CLI w6 的过滤集合一致）。
+  // 顶层 ext = 消息 ext 过滤掉模型相关键（与 CLI w6 / 官方 SDK 的过滤集合一致）。
   const extFilteredKeys = new Set([
-    'model_item_key', 'model_extra_params', 'reasoning_effort', 'mode_id',
-    'conversation_mode', 'conversation_init_ext', 'no_replace_for_regen',
+    'model_item_key', 'model_extra_params', 'reasoning_effort', 'memory_profile_key',
+    'selection_mode', 'mode_id', 'conversation_mode', 'conversation_init_ext', 'no_replace_for_regen',
   ])
   const ext = Object.fromEntries(Object.entries(messageExt).filter(([key]) => !extFilteredKeys.has(key)))
 
   // model_extra_params 需要是对象（CLI w6 会把 ext 里的 JSON 字符串解析成对象）。
   const modelConfig = { model_item_key: modelItemKey, model_extra_params: extraParams }
+  if (modelItemKey !== '' && selectionMode !== 'default' && memoryProfileKey !== '') modelConfig.memory_profile_key = memoryProfileKey
   if (effortNum !== undefined) modelConfig.reasoning_effort = effortNum
 
   const option = {
@@ -581,8 +600,9 @@ export function buildCompletionPayload({ text, model, effort, device = {}, now =
     related_deleted_message_ids: {},
     connector_info_list: [],
     model_config: modelConfig,
+    ...(!isContinuation && convMode.num !== undefined ? { conversation_mode: convMode.num } : {}),
     aggregate_params: {
-      conversation_mode: '',
+      conversation_mode: !isContinuation && convMode.num !== undefined ? String(convMode.num) : '',
       mode_id: modeId,
       model_item_key: modelItemKey,
       agent_mode: agentMode,
@@ -609,6 +629,8 @@ export function buildCompletionPayload({ text, model, effort, device = {}, now =
         content: { text_block: { text: String(text ?? '') } },
       }],
       message_status: 0,
+      // 官方客户端把模型/推理强度/任务参数放在消息级 ext 里；少了它服务端会回落默认豆包模型。
+      ext: messageExt,
     }],
     option,
     user_context: [],
@@ -679,8 +701,14 @@ export function createStreamParser({ onText = () => {}, onThought = () => {}, on
     const blockType = Number(block.block_type ?? 0)
     const content = block.content ?? {}
     if (blockType === 10040) {
-      thinkingCount += 1
-      inThinking = thinkingCount === 1
+      if (typeof block.is_finish === 'boolean') {
+        const nextThinking = !block.is_finish
+        if (nextThinking !== inThinking) thinkingCount += 1
+        inThinking = nextThinking
+      } else {
+        thinkingCount += 1
+        inThinking = thinkingCount === 1
+      }
       return
     }
     if (blockType === 10000) {
@@ -943,6 +971,41 @@ export function createDirectClient({
   }
 
   /**
+   * 查询账号已注册的本地桌面设备（/alice/dispatch/list_devices），
+   * 用于 Work 模式把 agent_task_param 绑定到真实的本地运行设备（如桌面端 Doubao.exe）。
+   */
+  async function fetchDevices(cookieArg) {
+    let cookie = typeof cookieArg === 'string' && cookieArg !== '' ? cookieArg : ''
+    try {
+      if (cookie === '') cookie = await auth.resolveCookie()
+    } catch {
+      cookie = ''
+    }
+    if (cookie === '') return { devices: [], error: '未登录' }
+    const url = `${baseUrl}/alice/dispatch/list_devices?${buildQueryParams(auth.deviceParams()).toString()}`
+    try {
+      const response = await fetchImpl(url, {
+        method: 'POST',
+        headers: headersFor(cookie, 'application/json, text/plain, */*'),
+        body: '{}',
+      })
+      if (!response.ok) return { devices: [], error: `HTTP ${response.status}` }
+      const payload = await response.json()
+      const raw = Array.isArray(payload?.data?.devices) ? payload.data.devices : []
+      const devices = raw
+        .filter((d) => d && d.device_id !== undefined && d.device_id !== null && String(d.device_id) !== '')
+        .map((d) => ({
+          deviceId: String(d.device_id),
+          appId: d.app_id !== undefined && d.app_id !== null ? String(d.app_id) : '',
+          deviceName: typeof d.device_name === 'string' ? d.device_name : '',
+        }))
+      return { devices, error: '' }
+    } catch (error) {
+      return { devices: [], error: messageOf(error) }
+    }
+  }
+
+  /**
    * 请求 /chat/completion 并按 SSE 流式回调文本/思考增量。
    * @param {object} options
    * @param {string} options.text - 完整提示词。
@@ -957,7 +1020,7 @@ export function createDirectClient({
    * @param {string} [options.localConversationId] - 指定本地会话 id（首轮固定值，便于后续续轮引回）
    * @param {{ conversationId: string, sectionId?: string, lastMessageIndex?: number }} [options.conversation] - 续轮的服务端会话
    */
-  async function chatStream({ text, model, effort, cookie, device, signal, onText, onThought, onProgress, localConversationId = '', conversation = undefined, attachments = [], followAsync: followAsyncOpt = false } = {}) {
+  async function chatStream({ text, model, effort, cookie, device, runtimeDevice, signal, onText, onThought, onProgress, localConversationId = '', conversation = undefined, attachments = [], followAsync: followAsyncOpt = false } = {}) {
     let useCookie = typeof cookie === 'string' && cookie !== '' ? cookie : ''
     if (useCookie === '') {
       try { useCookie = await auth.resolveCookie() } catch { useCookie = '' }
@@ -968,7 +1031,7 @@ export function createDirectClient({
     const dev = device ?? auth.deviceParams()
     const url = `${baseUrl}/chat/completion?${buildChatQueryParams(dev).toString()}`
     const cfg = typeof getConfig === 'function' ? (getConfig() ?? {}) : {}
-    const payload = buildCompletionPayload({ text, model, effort, device: dev, now: now(), workspace: typeof cfg.workspace === 'string' ? cfg.workspace : '', localConversationId, conversation, attachments })
+    const payload = buildCompletionPayload({ text, model, effort, device: dev, runtimeDevice, now: now(), workspace: typeof cfg.workspace === 'string' ? cfg.workspace : '', localConversationId, conversation, attachments })
     const response = await fetchImpl(url, {
       method: 'POST',
       headers: chatHeadersFor(useCookie),
@@ -1009,11 +1072,14 @@ export function createDirectClient({
       return error
     }
     const handleBlock = (block) => {
-      try {        // 认出 ReplyFinish 事件：记录后照常把这块交给解析器（end_type=3 不产出文本）
+      try {
+        // 认出 AnswerFinish(2) / ReplyFinish(3) 事件：记录后照常把这块交给解析器（两者都不产出文本）；
+        // Work 模式（agent_mode=1）在 end_type=2 后不会立刻发 end_type=3，而是空等 ~20-60s 才 EOF。
         if (!followAsync && !replyFinished && /^event:\s*SSE_REPLY_END\b/m.test(block)) {
           const dataLine = /^data:\s*(.*)$/m.exec(block)?.[1] ?? ''
           try {
-            if (JSON.parse(dataLine)?.end_type === 3) replyFinished = true
+            const endType = JSON.parse(dataLine)?.end_type
+            if (endType === 2 || endType === 3) replyFinished = true
           } catch { /* 非法 JSON 交给解析器处理 */ }
         }
         parser.handleBlock(block)
@@ -1130,6 +1196,7 @@ export function createDirectClient({
             effort: task?.effort,
             cookie,
             device: auth.deviceParams(),
+            runtimeDevice: task?.runtimeDevice,
             signal: controller.signal,
             onText: delta => {
               emitted = true
@@ -1200,5 +1267,5 @@ export function createDirectClient({
     }
   }
 
-  return { fetchModels, chatStream, runTask }
+  return { fetchModels, fetchDevices, chatStream, runTask }
 }

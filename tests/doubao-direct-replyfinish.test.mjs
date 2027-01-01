@@ -17,12 +17,23 @@ function sseResponse(events) {
 
 const ACK = 'id: 1\nevent: SSE_ACK\ndata: {"ack_client_meta":{"conversation_id":"c1","section_id":"s1"},"query_list":[{"message_index":1}]}\n\n';
 const TEXT = 'id: 2\nevent: STREAM_CHUNK\ndata: {"content_block":[{"block_type":10000,"content":{"text_block":{"text":"hi"}}}]}\n\n';
+const END2 = 'id: 3\nevent: SSE_REPLY_END\ndata: {"end_type":2,"answer_finish_attr":{"has_suggest":false}}\n\n';
 const END3 = 'id: 3\nevent: SSE_REPLY_END\ndata: {"end_type":3}\n\n';
 
 function makeClient(events) {
   const auth = { resolveCookie: async () => 'cookie=1', deviceParams: () => ({ deviceId: '1' }) };
   return createDirectClient({ auth, fetchImpl: async () => sseResponse(events), getConfig: () => ({}) });
 }
+
+test('chatStream: 见到 SSE_REPLY_END end_type=2(AnswerFinish) 也立刻收尾（Work 模式不发 end_type=3）', async () => {
+  const client = makeClient([ACK, TEXT, END2]);
+  const t0 = Date.now();
+  let text = '';
+  const out = await client.chatStream({ text: 'x', model: { id: 'person-deepseek-v4-1-flash-261017', agentMode: 1 }, onText: (d) => { text += d; } });
+  assert.equal(text, 'hi');
+  assert.ok(Date.now() - t0 < 1500, `should finish quickly, took ${Date.now() - t0}ms`);
+  assert.equal(out.conversationId, 'c1');
+});
 
 test('chatStream: 见到 SSE_REPLY_END end_type=3 就收尾（不陪等上游 60s）', async () => {
   const client = makeClient([ACK, TEXT, END3]);

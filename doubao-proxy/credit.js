@@ -132,6 +132,65 @@ export async function fetchDoubaoCredit({ cookie, fetchImpl = fetch, timeoutMs =
   }
 }
 
+/** 豆包聊天页地址（SSR HTML 内含当前登录账号的 screen_name / mobile / user_id）。 */
+export const ACCOUNT_INFO_URL = 'https://www.doubao.com/chat/'
+
+/**
+ * 从豆包网页 HTML 中提取账号昵称、脱敏手机号与用户 ID。
+ * @param {string} html
+ * @returns {{ screenName: string, mobile: string, userId: string } | null}
+ */
+export function parseAccountInfoFromHtml(html) {
+  const text = String(html ?? '')
+  const decodeJsonStr = (raw) => {
+    if (!raw) return ''
+    try { return JSON.parse(`"${raw}"`) } catch { return raw }
+  }
+  const snMatch = text.match(/"screen_name"\s*:\s*"((?:[^"\\]|\\.)*)"/)
+  const mobMatch = text.match(/"mobile"\s*:\s*"((?:[^"\\]|\\.)*)"/)
+  const uidMatch = text.match(/"user_id"\s*:\s*"?(\d{6,})"?/)
+  const screenName = decodeJsonStr(snMatch?.[1] || '').trim()
+  const mobile = decodeJsonStr(mobMatch?.[1] || '').trim()
+  const userId = String(uidMatch?.[1] || '').trim()
+  if (!screenName && !mobile && !userId) return null
+  return { screenName, mobile, userId }
+}
+
+/**
+ * 用登录 Cookie 拉取豆包账号名（screenName / mobile / userId）。
+ *
+ * @param {object} options
+ * @param {string} options.cookie
+ * @param {typeof fetch} [options.fetchImpl]
+ * @param {number} [options.timeoutMs]
+ * @returns {Promise<{ screenName: string, mobile: string, userId: string } | null>}
+ */
+export async function fetchDoubaoAccountInfo({ cookie, fetchImpl = fetch, timeoutMs = 8_000 }) {
+  if (typeof cookie !== 'string' || cookie === '') return null
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  timer.unref?.()
+  try {
+    const response = await fetchImpl(ACCOUNT_INFO_URL, {
+      method: 'GET',
+      headers: {
+        accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'accept-language': 'zh-CN,zh;q=0.9',
+        'user-agent': OVERVIEW_USER_AGENT,
+        cookie,
+      },
+      signal: controller.signal,
+    })
+    if (!response.ok) return null
+    const html = await response.text()
+    return parseAccountInfoFromHtml(html)
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /**
  * 积分读取服务。
  *
