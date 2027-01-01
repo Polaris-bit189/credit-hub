@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createPoolApp } from '../lib/app.mjs';
-import { isPanelName, panelMembers, panelMergeModel, buildMergePrompt, formatPanelAnswer, extractTextFromAnthropicMessage } from '../lib/panel.mjs';
+import { isPanelName, panelMembers, panelMergeModel, buildMergePrompt, formatPanelAnswer, extractTextFromAnthropicMessage, anonymizeAnswers, buildReviewPrompt } from '../lib/panel.mjs';
 
 function startFakeUpstream(handler) {
   return new Promise((resolve) => {
@@ -18,21 +18,38 @@ function startFakeUpstream(handler) {
   });
 }
 
-let app, baseUrl, tmpDir, cfgPath, fakeA, fakeB, fakeMerge;
+let app, baseUrl, tmpDir, cfgPath, fakeA, fakeB, fakeMerge, seenPrompts;
+
+function promptOf(body) {
+  try {
+    const b = JSON.parse(body || '{}');
+    const c = b?.messages?.[0]?.content;
+    if (typeof c === 'string') return c;
+    if (Array.isArray(c)) return c.filter((x) => x && x.type === 'text' && typeof x.text === 'string').map((x) => x.text).join('');
+    return '';
+  } catch { return ''; }
+}
 
 before(async () => {
+  seenPrompts = { a: [], b: [], merge: [] };
   fakeA = await startFakeUpstream((req, res, body) => {
+    const prompt = promptOf(body);
+    seenPrompts.a.push(prompt);
+    const text = /【回答 [A-Z]】/.test(prompt) ? 'review from A' : 'answer from A';
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ id: 'msg_a', type: 'message', role: 'assistant', model: 'model-a', content: [{ type: 'text', text: 'answer from A' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }));
+    res.end(JSON.stringify({ id: 'msg_a', type: 'message', role: 'assistant', model: 'model-a', content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }));
   });
   fakeB = await startFakeUpstream((req, res, body) => {
+    const prompt = promptOf(body);
+    seenPrompts.b.push(prompt);
+    const text = /【回答 [A-Z]】/.test(prompt) ? 'review from B' : 'answer from B';
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ id: 'msg_b', type: 'message', role: 'assistant', model: 'model-b', content: [{ type: 'text', text: 'answer from B' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }));
+    res.end(JSON.stringify({ id: 'msg_b', type: 'message', role: 'assistant', model: 'model-b', content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }));
   });
   // merge 模型：把收到的 prompt 里的关键信息回显出来
   fakeMerge = await startFakeUpstream((req, res, body) => {
-    const b = JSON.parse(body || '{}');
-    const prompt = (b.messages && b.messages[0] && b.messages[0].content) || '';
+    const prompt = promptOf(body);
+    seenPrompts.merge.push(prompt);
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ id: 'msg_merge', type: 'message', role: 'assistant', model: 'merge', content: [{ type: 'text', text: 'MERGED: ' + String(prompt).slice(0, 60) }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }));
   });
@@ -56,6 +73,7 @@ before(async () => {
     panels: {
       'panel:review': { members: ['route-a', 'route-b'], merge: 'route-merge' },
       'panel:plain': { members: ['route-a', 'route-b'] },
+      'panel:council': { members: ['route-a', 'route-b'], merge: 'route-merge', review: true },
     },
   };
   fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
@@ -137,4 +155,68 @@ test('panel: /v1/models 列出 panel 虚拟模型', async () => {
   assert.ok(ids.includes('panel:review'));
   const e = j.data.find((d) => d.id === 'panel:review');
   assert.equal(e.owned_by, 'credit-hub-panel');
+});
+
+test('panel 纯函数: anonymizeAnswers / buildReviewPrompt', () => {
+  const anon = anonymizeAnswers([{ member: 'r1', text: '甲' }, { member: 'r2', text: '乙' }]);
+  assert.deepEqual(anon, [{ label: 'A', text: '甲' }, { label: 'B', text: '乙' }]);
+  assert.deepEqual(anonymizeAnswers(null), []);
+  const rp = buildReviewPrompt('原问题', anon);
+  assert.match(rp, /原问题/);
+  assert.match(rp, /【回答 A】/);
+  assert.match(rp, /【回答 B】/);
+  assert.match(rp, /甲/);
+  assert.match(rp, /乙/);
+  assert.ok(!rp.includes('r1') && !rp.includes('r2')); // 匿名化：不泄露成员名
+});
+
+test('panel 纯函数: buildMergePrompt 带 reviews / formatPanelAnswer 带 reviews', () => {
+  const p = buildMergePrompt('问题是什么', [{ member: 'r1', text: '答1' }, { member: 'r2', text: '答2' }], [{ member: 'r1', text: '互评1' }]);
+  assert.match(p, /答1/);
+  assert.match(p, /互评1/);
+  assert.match(p, /互评/);
+  const f = formatPanelAnswer([{ member: 'r1', text: '答1' }], { merged: '结论', reviews: [{ member: 'r1', text: '互评1' }] });
+  assert.match(f, /### 互评/);
+  assert.match(f, /互评1/);
+  assert.ok(f.indexOf('### 互评') < f.indexOf('### 汇总'), '互评在汇总之前');
+  assert.ok(f.indexOf('答1') < f.indexOf('### 互评'), '互评在各成员回答之后');
+});
+
+test('panel: review 未启用 → 只有一轮（不调互评）', async () => {
+  seenPrompts.a.length = 0; seenPrompts.b.length = 0; seenPrompts.merge.length = 0;
+  const r = await post({ model: 'panel:review', max_tokens: 16, messages: [{ role: 'user', content: '帮我 review 这段代码' }] });
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  const text = j.content[0].text;
+  assert.ok(!/互评/.test(text));
+  assert.equal(seenPrompts.a.length, 1);
+  assert.equal(seenPrompts.b.length, 1);
+  assert.equal(seenPrompts.merge.length, 1);
+});
+
+test('panel: review: true → 三阶段 Answer → Review → Decide', async () => {
+  seenPrompts.a.length = 0; seenPrompts.b.length = 0; seenPrompts.merge.length = 0;
+  const r = await post({ model: 'panel:council', max_tokens: 16, messages: [{ role: 'user', content: '这个方案可行吗' }] });
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.equal(j.type, 'message');
+  const text = j.content[0].text;
+  // Answer + Review 阶段：每个成员各 2 次调用
+  assert.equal(seenPrompts.a.length, 2);
+  assert.equal(seenPrompts.b.length, 2);
+  assert.equal(seenPrompts.merge.length, 1);
+  // 评审请求里是匿名答案，不含成员名
+  const reviewPrompt = seenPrompts.a[1];
+  assert.match(reviewPrompt, /【回答 A】/);
+  assert.match(reviewPrompt, /【回答 B】/);
+  assert.ok(!reviewPrompt.includes('route-a') && !reviewPrompt.includes('route-b'));
+  // merge prompt 带上了互评
+  assert.match(seenPrompts.merge[0], /review from A/);
+  assert.match(seenPrompts.merge[0], /review from B/);
+  // 输出含 互评 段（在 汇总 之前）
+  assert.match(text, /### 互评/);
+  assert.match(text, /review from A/);
+  assert.match(text, /review from B/);
+  assert.match(text, /汇总/);
+  assert.ok(text.indexOf('### 互评') < text.indexOf('### 汇总'));
 });
