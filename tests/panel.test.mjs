@@ -18,7 +18,7 @@ function startFakeUpstream(handler) {
   });
 }
 
-let app, baseUrl, tmpDir, cfgPath, fakeA, fakeB, fakeMerge, seenPrompts;
+let app, baseUrl, tmpDir, cfgPath, fakeA, fakeB, fakeMerge, seenPrompts, failB;
 
 function promptOf(body) {
   try {
@@ -32,6 +32,7 @@ function promptOf(body) {
 
 before(async () => {
   seenPrompts = { a: [], b: [], merge: [] };
+  failB = { answer: false, review: false };
   fakeA = await startFakeUpstream((req, res, body) => {
     const prompt = promptOf(body);
     seenPrompts.a.push(prompt);
@@ -42,7 +43,13 @@ before(async () => {
   fakeB = await startFakeUpstream((req, res, body) => {
     const prompt = promptOf(body);
     seenPrompts.b.push(prompt);
-    const text = /【回答 [A-Z]】/.test(prompt) ? 'review from B' : 'answer from B';
+    const isReview = /【回答 [A-Z]】/.test(prompt);
+    if ((isReview && failB.review) || (!isReview && failB.answer)) {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'fake b down' } }));
+      return;
+    }
+    const text = isReview ? 'review from B' : 'answer from B';
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ id: 'msg_b', type: 'message', role: 'assistant', model: 'model-b', content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }));
   });
@@ -180,6 +187,31 @@ test('panel 纯函数: buildMergePrompt 带 reviews / formatPanelAnswer 带 revi
   assert.match(f, /互评1/);
   assert.ok(f.indexOf('### 互评') < f.indexOf('### 汇总'), '互评在汇总之前');
   assert.ok(f.indexOf('答1') < f.indexOf('### 互评'), '互评在各成员回答之后');
+});
+
+test('panel: review: true，某成员 Answer 阶段失败 → Review 只发给成功的成员', async () => {
+  seenPrompts.a.length = 0; seenPrompts.b.length = 0; seenPrompts.merge.length = 0;
+  failB.answer = true;
+  let r;
+  try { r = await post({ model: 'panel:council', max_tokens: 16, messages: [{ role: 'user', content: '这个方案可行吗' }] }); }
+  finally { failB.answer = false; }
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  const text = j.content[0].text;
+  // Answer 阶段：A 成功、B 失败（被 500 拒）；Review 阶段：只发给 A（不再调 B）
+  assert.equal(seenPrompts.a.length, 2);
+  assert.equal(seenPrompts.b.length, 1);
+  assert.equal(seenPrompts.merge.length, 1);
+  // 只有一份匿名答案（A）
+  const reviewPrompt = seenPrompts.a[1];
+  assert.match(reviewPrompt, /【回答 A】/);
+  assert.ok(!/【回答 B】/.test(reviewPrompt), '失败成员的答案不应出现在评审 prompt 中');
+  // 输出里「成员」编号不错位：只有一名回答成员（成员 1），没有「成员 2」
+  assert.match(text, /### 成员 1：route-a/);
+  assert.ok(!/成员 2：/.test(text), '不应出现错位的 成员 2');
+  assert.match(text, /### 互评/);
+  assert.match(text, /review from A/);
+  assert.ok(!/review from B/.test(text));
 });
 
 test('panel: review 未启用 → 只有一轮（不调互评）', async () => {
