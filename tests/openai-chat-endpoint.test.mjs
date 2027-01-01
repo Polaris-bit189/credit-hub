@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createPoolApp } from '../lib/app.mjs';
+import { usageDay } from '../lib/usage.mjs';
 
 function startFakeUpstream(handler) {
   return new Promise((resolve) => {
@@ -18,6 +19,12 @@ function startFakeUpstream(handler) {
 }
 
 let app, baseUrl, tmpDir, cfgPath, fakeAnthropic, fakeOpenAI;
+
+function usageRows() {
+  const file = path.join(tmpDir, 'usage', `usage-${usageDay(Date.now())}.jsonl`);
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+}
 
 before(async () => {
   // 假 Anthropic 上游：回非流式 JSON 或 SSE
@@ -45,6 +52,7 @@ before(async () => {
       res.write('data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}\n\n');
       res.write('data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"yo"}}]}\n\n');
       res.write('data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n');
+      res.write('data: {"id":"c1","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2}}\n\n');
       res.write('data: [DONE]\n\n');
       res.end();
       return;
@@ -120,6 +128,52 @@ test('/v1/chat/completions: OpenAI 兼容上游也能接（流式 + 非流式）
   const text = await r2.text();
   assert.match(text, /"content":"yo"/);
   assert.match(text, /\[DONE\]/);
+});
+
+test('/v1/chat/completions: 成功请求写入 usage 账本（4 条子路 + 非流式 usage 字段）', async () => {
+  const before = usageRows().length;
+  // A. OpenAI 上游 + 流式（usage 在流尾 chunk 里）
+  let r = await chat({ model: 'oai-route', messages: [{ role: 'user', content: 'hi' }], max_tokens: 16, stream: true });
+  assert.equal(r.status, 200);
+  await r.text();
+  // B. OpenAI 上游 + 非流式
+  r = await chat({ model: 'oai-route', messages: [{ role: 'user', content: 'hi' }], max_tokens: 16 });
+  assert.equal(r.status, 200);
+  await r.json();
+  // C. Anthropic 上游 + 流式（usage 经 message_delta 返回）
+  r = await chat({ model: 'main', messages: [{ role: 'user', content: 'hi' }], max_tokens: 16, stream: true });
+  assert.equal(r.status, 200);
+  await r.text();
+  // D. Anthropic 上游 + 非流式
+  r = await chat({ model: 'main', messages: [{ role: 'user', content: 'hi' }], max_tokens: 16 });
+  assert.equal(r.status, 200);
+  await r.json();
+
+  const rows = usageRows().slice(before);
+  assert.equal(rows.length, 4, '4 条成功子路各写一行，不再遗漏');
+  assert.ok(rows.every((x) => x.ok === true && x.outcome === 'ok' && x.status === 200));
+  const b = rows.find((x) => x.route === 'oai-route' && x.stream === false);
+  assert.equal(b.provider, 'oai');
+  assert.equal(b.model, 'oai-m');
+  assert.equal(b.requestedModel, 'oai-route');
+  assert.equal(b.inputTokens, 2);
+  assert.equal(b.outputTokens, 1);
+  assert.equal(b.ttftMs, null);
+  const d = rows.find((x) => x.route === 'main' && x.stream === false);
+  assert.equal(d.provider, 'anth');
+  assert.equal(d.inputTokens, 3);
+  assert.equal(d.outputTokens, 1);
+  // 流式两路至少记录到输出 token（usage 来自 relay 返回）
+  for (const s of rows.filter((x) => x.stream === true)) {
+    assert.ok(s.outputTokens >= 1, '流式成功请求应带 outputTokens');
+  }
+  // Anthropic 流式：message_delta usage（仅 output_tokens）也能写出 outputTokens
+  const c = rows.find((x) => x.route === 'main' && x.stream === true);
+  assert.equal(c.outputTokens, 1);
+  // OpenAI 透传流式：取最后一个带 usage 的 chunk
+  const a = rows.find((x) => x.route === 'oai-route' && x.stream === true);
+  assert.equal(a.inputTokens, 4);
+  assert.equal(a.outputTokens, 2);
 });
 
 test('/v1/chat/completions: 鉴权失败 401；messages 为空 400', async () => {

@@ -43,8 +43,6 @@ export function crc32Hex(bytes) {
   return ((crc ^ 0xffffffff) >>> 0).toString(16).padStart(8, '0');
 }
 
-const sniffMime = sniffImageMime;
-
 export function allowedUploadHost(host, { imagex = false } = {}) {
   if (typeof host !== 'string' || host === '' || /[/@:]/.test(host)) {
     throw new ImageUploadError('豆包返回了非法的图片上传域名', { code: 'image_upload_failed', status: 502, stage: 'host' });
